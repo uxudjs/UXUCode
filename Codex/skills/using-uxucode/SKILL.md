@@ -7,6 +7,7 @@ user-invocable: false
 # UXUCode Routing
 
 Select only the public workflow needed for the current phase:
+- challenge the problem framing and design a falsification experiment → `reframe`
 - unclear or high-risk feature → `spec`
 - approved specification, clear multi-step request or thorough debug evidence → `plan`
 - approved task → `build`

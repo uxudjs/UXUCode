@@ -202,6 +202,7 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 |---|---|---|---|
 | 查看說明 | `/uxu-code:help` | `@help` | 命令目錄、流程和指南路徑 |
 | 選擇模式 | `/uxu-code:mode full` | `@mode full` | 目前實作與輸出策略 |
+| 重新定義問題 | `/uxu-code:reframe` | `@reframe` | 從第一性原理重建目標、限制條件與解空間，並設計能推翻新模型的實驗 |
 | 稽核複雜度 | `/uxu-code:audit` | `@audit` | 可刪除、重用或取代的候選項 |
 | 盤點技術債 | `/uxu-code:debt` | `@debt` | 債務邊界和升級條件 |
 | 產生提交資訊 | `/uxu-code:commit` | `@commit` | 根據真實差異產生的提交建議 |

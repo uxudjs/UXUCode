@@ -7,7 +7,9 @@ description: Show the UXUCode command catalog, workflow, modes, and language-spe
 
 Use the host-native command form: Claude Code uses `/uxu-code:<command>`; Codex uses `@<command>`.
 
-List exactly these public commands: `help`, `spec`, `plan`, `build`, `debug`, `test`, `review`, `simplify`, `ship`, `mode`, `audit`, `debt`, `commit`, `compress`, `stats`, `status`, and `clean`.
+List exactly these public commands: `help`, `reframe`, `spec`, `plan`, `build`, `debug`, `test`, `review`, `simplify`, `ship`, `mode`, `audit`, `debt`, `commit`, `compress`, `stats`, `status`, and `clean`.
+
+Use `reframe` to challenge the problem definition, rebuild the model from first principles, and design a test that could disprove it.
 
 Recommend this workflow: run `spec` when requirements or material risks are unresolved, then use `plan → build → review → simplify → ship`. Allow `plan` to start from thorough debug evidence or clear user requirements. Explain that `build auto` requires an approved stable plan and reliable tests.
 

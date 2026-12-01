@@ -4,7 +4,7 @@ const { readConfig, writeConfig } = require('./hook-state');
 const { policyFor, resolveMode, supportedModes, workflowPolicy } = require('./mode-policy');
 const { statusSnapshot } = require('./uxu-statusline');
 
-const commands = new Set(['help', 'spec', 'plan', 'build', 'debug', 'test', 'review', 'simplify', 'ship', 'mode', 'audit', 'debt', 'commit', 'compress', 'stats', 'status', 'clean']);
+const commands = new Set(['help', 'reframe', 'spec', 'plan', 'build', 'debug', 'test', 'review', 'simplify', 'ship', 'mode', 'audit', 'debt', 'commit', 'compress', 'stats', 'status', 'clean']);
 const modes = new Set(supportedModes);
 function emit(text) {
   if (!text) return;

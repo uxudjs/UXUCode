@@ -118,7 +118,7 @@ const definitions = [
     ]
   }
 ];
-const commands = ['help', 'spec', 'plan', 'build', 'debug', 'test', 'review', 'simplify', 'ship', 'mode', 'audit', 'debt', 'commit', 'compress', 'stats', 'status', 'clean'];
+const commands = ['help', 'reframe', 'spec', 'plan', 'build', 'debug', 'test', 'review', 'simplify', 'ship', 'mode', 'audit', 'debt', 'commit', 'compress', 'stats', 'status', 'clean'];
 const modes = ['standard', 'lite', 'full', 'ultra', 'off'];
 const environmentContracts = [
   [/项目环境/, /`\.venv\/`/, /构建、修复、测试或配置请求可授权所需的项目内环境修改/, /只读请求不得创建环境或安装依赖/, /仓库外环境变更/, /再取得明确授权/, /不是系统级沙箱/],

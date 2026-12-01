@@ -202,6 +202,7 @@ Only a high-risk `action_id` directly enumerated by an approved project specific
 |---|---|---|---|
 | Show help | `/uxu-code:help` | `@help` | Command catalog, workflow, and guide path |
 | Select a mode | `/uxu-code:mode full` | `@mode full` | Current implementation and output policy |
+| Reframe a problem | `/uxu-code:reframe` | `@reframe` | A rebuilt objective, constraints, solution space, and an experiment that could disprove the model |
 | Audit complexity | `/uxu-code:audit` | `@audit` | Candidates to remove, reuse, or replace |
 | Inventory debt | `/uxu-code:debt` | `@debt` | Debt boundaries and upgrade conditions |
 | Draft a commit message | `/uxu-code:commit` | `@commit` | A suggestion based on the observed diff |
