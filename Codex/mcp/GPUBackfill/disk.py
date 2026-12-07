@@ -12,6 +12,10 @@ MIB = 1048576
 FIELDS = {'paths', 'growth_mib', 'checkpoint_mib', 'safety_mib'}
 
 
+class WriteDirectoryChanged(ValueError):
+    pass
+
+
 def amount(value):
     if type(value) is not int or not 0 <= value <= 2 ** 40:
         raise ValueError('disk budgets must be nonnegative integer MiB')
@@ -47,6 +51,20 @@ def path_at(value, root):
     if path.is_symlink():
         raise ValueError('linked disk path')
     return path
+
+
+def directory_identities(root, paths, fs):
+    identities = []
+    for value in paths:
+        try:
+            path = path_at(value, root)
+            info = path.stat()
+        except (OSError, ValueError) as error:
+            raise WriteDirectoryChanged('disk write directory is unavailable: ' + value) from error
+        if not stat.S_ISDIR(info.st_mode) or filesystem(path) != fs:
+            raise WriteDirectoryChanged('disk write directory is on a different mount or has changed type: ' + value)
+        identities.append((info.st_dev, info.st_ino))
+    return tuple(identities)
 
 
 def member(path, device):

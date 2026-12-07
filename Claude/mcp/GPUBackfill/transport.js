@@ -59,6 +59,24 @@ function loadBundle() {
   return Object.fromEntries(FILES.map(name => [name, fs.readFileSync(path.join(__dirname, name), 'utf8')]));
 }
 
+function windowsSSH() {
+  const locations = [
+    [process.env.SystemRoot, 'System32', 'OpenSSH'],
+    [process.env.ProgramFiles, 'Git', 'usr', 'bin'],
+    [process.env.ProgramW6432, 'Git', 'usr', 'bin']
+  ];
+  for (const [root, ...parts] of locations) {
+    if (!root || !path.win32.isAbsolute(root)) continue;
+    const executable = path.win32.join(root, ...parts, 'ssh.exe');
+    if (fs.existsSync(executable)) return executable;
+  }
+}
+
+function transportError(code, message, requestState = 'unknown') {
+  const hint = requestState === 'unknown' ? ' Check gpu_status after reconnecting before retrying a mutation.' : '';
+  return Object.assign(new Error(message + hint), { code, requestState });
+}
+
 async function invoke(target, request, options = {}) {
   target = validateTarget(target);
   if (!request || typeof request !== 'object' || Array.isArray(request) || !ACTIONS.has(request.action)) {
@@ -66,7 +84,8 @@ async function invoke(target, request, options = {}) {
   }
   const files = options.files || loadBundle();
   const bootstrap = options.bootstrap === undefined ? fs.readFileSync(path.join(__dirname, 'bootstrap.py'), 'utf8') : options.bootstrap;
-  const launch = buildLaunch(target, bootstrap, options.platform || process.platform);
+  const platform = options.platform || process.platform;
+  const launch = buildLaunch(target, bootstrap, platform);
   const payload = JSON.stringify({ request: { ...request, root: target.root }, files, release_id: bundleIdentity(files) });
   if (Buffer.byteLength(payload) > MAX_OUTPUT) throw new Error('GPUBackfill request is too large');
   return new Promise((resolve, reject) => {
@@ -74,7 +93,6 @@ async function invoke(target, request, options = {}) {
     let stdout = '';
     let stderr = '';
     let outputBytes = 0;
-    let timer;
     let child;
     const finish = (error, value) => {
       if (done) return;
@@ -82,42 +100,70 @@ async function invoke(target, request, options = {}) {
       clearTimeout(timer);
       if (error) reject(error); else resolve(value);
     };
-    try {
-      child = (options.spawn || childProcess.spawn)(launch.command, launch.args, {
-        shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
-      });
-    } catch (error) { finish(error); return; }
-    timer = setTimeout(() => {
-      child.kill();
-      finish(new Error('GPUBackfill control request timed out; inspect status before retrying a mutation'));
+    const timer = setTimeout(() => {
+      finish(transportError('transport_timeout', 'GPUBackfill control request timed out.'));
+      child?.kill();
     }, options.timeoutMs || 30000);
-    child.on('error', error => finish(new Error(`GPUBackfill transport failed: ${error.message}`)));
-    child.stdin.on('error', error => finish(new Error(`GPUBackfill input failed: ${error.message}`)));
-    for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']]) {
-      stream.setEncoding('utf8');
-      stream.on('data', chunk => {
-        outputBytes += Buffer.byteLength(chunk);
-        if (outputBytes > MAX_OUTPUT) {
-          child.kill();
-          finish(new Error('GPUBackfill output exceeded 4 MiB'));
-        } else if (name === 'stdout') stdout += chunk;
-        else stderr = (stderr + chunk).slice(-8192);
-      });
-    }
-    child.on('close', (code, signal) => {
-      if (done) return;
-      if (code !== 0) {
-        finish(new Error(`GPUBackfill transport exited ${code === null ? signal : code}${stderr.trim() ? ': ' + stderr.trim() : ''}`));
-        return;
-      }
+    const start = command => {
+      let current;
+      let spawned = false;
+      let inputError;
+      const failed = error => {
+        if (done || (current && current !== child)) return;
+        if (!spawned && error.code === 'ENOENT' && platform === 'win32' && command === 'ssh') {
+          const fallback = windowsSSH();
+          if (fallback) { start(fallback); return; }
+        }
+        finish(transportError('transport_start_failed', `GPUBackfill transport failed: ${error.message}`,
+          spawned ? 'unknown' : 'not_sent'));
+      };
       try {
-        const result = JSON.parse(stdout);
-        if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Expected an object');
-        if (result.error) throw new Error(typeof result.error === 'string' ? result.error : JSON.stringify(result.error));
-        finish(null, result);
-      } catch (error) { finish(new Error(`GPUBackfill response: ${error.message}`)); }
-    });
-    child.stdin.end(payload);
+        current = (options.spawn || childProcess.spawn)(command, launch.args, {
+          shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']
+        });
+      } catch (error) { failed(error); return; }
+      child = current;
+      current.on('error', failed);
+      current.once('spawn', () => {
+        spawned = true;
+        current.stdin.end(payload);
+      });
+      current.stdin.on('error', error => {
+        inputError = error;
+      });
+      for (const [stream, name] of [[current.stdout, 'stdout'], [current.stderr, 'stderr']]) {
+        stream.setEncoding('utf8');
+        stream.on('data', chunk => {
+          if (done || current !== child) return;
+          outputBytes += Buffer.byteLength(chunk);
+          if (outputBytes > MAX_OUTPUT) {
+            finish(transportError('transport_output_limit', 'GPUBackfill output exceeded 4 MiB.'));
+            current.kill();
+          } else if (name === 'stdout') stdout += chunk;
+          else stderr = (stderr + chunk).slice(-8192);
+        });
+      }
+      current.on('close', (code, signal) => {
+        if (done || current !== child) return;
+        if (code !== 0) {
+          const cause = stderr.trim() || inputError?.message;
+          const detail = cause ? ': ' + cause : '';
+          finish(transportError('transport_closed', `GPUBackfill transport exited ${code === null ? signal : code}${detail}`));
+          return;
+        }
+        if (!stdout && inputError) {
+          finish(transportError('transport_input_failed', `GPUBackfill input failed: ${inputError.message}`));
+          return;
+        }
+        try {
+          const result = JSON.parse(stdout);
+          if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('Expected an object');
+          if (result.error) throw new Error(typeof result.error === 'string' ? result.error : JSON.stringify(result.error));
+          finish(null, result);
+        } catch (error) { finish(transportError('transport_response_failed', `GPUBackfill response: ${error.message}`)); }
+      });
+    };
+    start(launch.command);
   });
 }
 

@@ -22,6 +22,8 @@ UXUCode 把需求澄清、计划、实现、调试、测试、评审、简化和
 
 Codex 和 Claude Code 插件同时内置 `GPUBackfill` MCP：自动探测指定 Linux 机器上的 NVIDIA GPU，由 AI 询问你选择哪些卡或全选，再利用空闲容量调度任务。客户端需要已有 Node.js 20+；远程使用已配置的 SSH。更新后重载宿主即可发现工具，遵循启用和信任设置，不会自动开始训练。OpenClaw 不接入此 MCP。
 
+控制连接返回 `request_state: unknown` 时，重新连接后先用原 `job_id` 查询 `gpu_status`。若任务需要核验，先核对原请求、写入目录与完整断点。
+
 当任务需要先明确范围时，可以从 `spec` 开始；需求已经清楚时，也可以直接进入 `plan`。推荐流程：
 
 ```text
@@ -174,6 +176,8 @@ UXUCode 把需求釐清、計畫、實作、除錯、測試、評審、簡化和
 
 Codex 和 Claude Code 外掛同時內建 `GPUBackfill` MCP：自動探測指定 Linux 機器上的 NVIDIA GPU，由 AI 詢問你選擇哪些卡或全選，再利用閒置容量排程任務。用戶端需要既有 Node.js 20+；遠端使用已設定的 SSH。更新後重新載入宿主即可發現工具，遵循啟用和信任設定，不會自動開始訓練。OpenClaw 不接入此 MCP。
 
+控制連線回傳 `request_state: unknown` 時，重新連線後先用原 `job_id` 查詢 `gpu_status`。若作業需要核驗，先核對原請求、寫入目錄與完整斷點。
+
 當任務需要先明確範圍時，可以從 `spec` 開始；需求已經清楚時，也可以直接進入 `plan`。推薦流程：
 
 ```text
@@ -325,6 +329,8 @@ UXUCode connects requirement clarification, planning, implementation, debugging,
 Version 5.3.0 shortens the policy sent by Claude Code and Codex hooks. In `standard` mode, the review route text dropped from 253 to 212 tokens on both hosts using `o200k_base`. When a failure repeats without new evidence, the debugging workflow tests a different hypothesis. Give `@stats` or `/uxu-code:stats` paired task records to see cost per accepted task, including failed work, and which tasks regressed. [Reproduce the hook measurement](work-products/tests/measure-hook-input.py)
 
 The Codex and Claude Code plugins include the `GPUBackfill` MCP: it discovers NVIDIA GPUs on a specified Linux machine, lets the AI ask you to select some or all cards, and schedules tasks into available capacity. The client requires an existing Node.js 20+ installation and configured SSH for remote use. Reload the host after updating to discover the tools, subject to enablement and trust settings; updating does not start training. This MCP is not integrated with OpenClaw.
+
+If the control connection reports `request_state: unknown`, reconnect and query `gpu_status` with the original `job_id`. If the task needs verification, check the original request, managed write directories, and complete checkpoint first.
 
 Start with `spec` when the scope still needs definition; when the request is already clear, you can go directly to `plan`. Recommended flow:
 

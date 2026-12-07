@@ -83,6 +83,80 @@ class ReviewFixes(unittest.TestCase):
                 mock.patch.object(worker.time, 'monotonic', return_value=now):
             return worker.dispatch(dict(action='status', root=str(self.root), job_id='job'))['jobs'][0]
 
+    def test_partial_and_missing_submissions_can_be_checked_without_writes(self):
+        job = self.submit()
+        (job / 'status.json').unlink()
+        before = tree(self.root)
+        status = self.status()
+        self.assertEqual(status['status'], 'needs_verification')
+        self.assertEqual(status['reason'], 'submission_record_incomplete')
+        self.assertEqual(status['request_id'], worker._read(job / 'identity.json')['request_id'])
+        absent = worker.dispatch(dict(action='status', root=str(self.root), job_id='absent'))
+        self.assertEqual(absent['jobs'], [])
+        self.assertEqual(tree(self.root), before)
+
+    def test_released_history_is_ignored_but_active_corrupt_reservation_blocks(self):
+        base = self.owned_base()
+        reservation = base / 'state/reservations' / ('a' * 32 + '.json')
+        reservation.write_text('incomplete historical json', encoding='utf-8')
+        lease = worker._lock(reservation.with_suffix('.lock'))
+        try:
+            with self.assertRaises(ValueError):
+                worker._active(base)
+        finally:
+            lease.close()
+        self.assertEqual(worker._active(base), [])
+
+    def test_read_retries_when_an_atomic_update_replaces_opening_inode(self):
+        ledger = self.root / 'ledger.json'
+        updated = self.root / 'next.json'
+        ledger.write_text('{"sequence":1}', encoding='utf-8')
+        updated.write_text('{"sequence":2}', encoding='utf-8')
+        original = os.open
+
+        def open_ledger(name, flags, *args):
+            if name == str(ledger) and updated.exists():
+                updated.replace(ledger)
+            return original(name, flags, *args)
+
+        with mock.patch.object(worker.os, 'open', side_effect=open_ledger):
+            self.assertEqual(worker._read(ledger), {'sequence': 2})
+
+    def test_current_wait_reason_clears_old_detail_and_reports_disk_shortfall(self):
+        job = self.submit()
+        before = worker.acquire
+        published = []
+
+        def acquire(*args, **kwargs):
+            if not published:
+                raise ValueError('disk mount is unavailable')
+            self.sample['disk_free_mib'] = 0
+            return before(*args, **kwargs)
+
+        def tick(_):
+            published.append(worker._read(job / 'status.json'))
+            if len(published) == 2:
+                worker._write(job / 'CANCEL', {'cancelled': True}, exclusive=True)
+
+        with mock.patch.object(worker, 'acquire', side_effect=acquire), mock.patch.object(worker.time, 'sleep', side_effect=tick):
+            worker.run_job(self.root, 'job')
+        self.assertEqual(published[0]['reason'], 'resource_or_ledger_unavailable')
+        self.assertEqual(published[0]['detail'], 'disk mount is unavailable')
+        self.assertEqual(published[1]['reason'], 'disk_free_mib_headroom')
+        self.assertNotIn('detail', published[1])
+        self.assertEqual([value['attempt'] for value in published], [0, 0])
+
+    def test_changed_output_directory_is_detected_before_more_work_is_admitted(self):
+        queue = self.queue()
+        request = worker.validate_job(self.job(), self.root, queue)
+        reservation = worker.acquire(self.root, request, 'attempt-0001')
+        self.addCleanup(reservation.close)
+        output = Path(request['disk']['paths'][0])
+        self.assertIsNone(worker._pressure(self.root, request, reservation))
+        output.rename(output.with_name('old-output'))
+        output.mkdir()
+        self.assertEqual(worker._pressure(self.root, request, reservation), 'disk_write_directory_changed')
+
     def launch_state(self, job):
         value = worker._read(job / 'status.json')
         value.update(launch_boot_id=BOOT_A, launch_monotonic_seconds=1000)

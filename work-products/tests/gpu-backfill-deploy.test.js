@@ -42,7 +42,7 @@ test('bundle identity binds all fixed runtime files, in stable filename order', 
   assert.throws(() => transport.bundleIdentity({ ...files, '../escape.py': 'bad' }));
 });
 
-function fakeSpawn(output, capture) {
+function fakeSpawn(output, capture, code = 0) {
   return (command, args, options) => {
     capture.command = command; capture.args = args; capture.options = options;
     const child = new EventEmitter();
@@ -52,8 +52,14 @@ function fakeSpawn(output, capture) {
     child.stdin.on('data', value => { input += value; });
     child.stdin.on('finish', () => {
       capture.payload = JSON.parse(input);
-      queueMicrotask(() => { child.stdout.write(output); child.stdout.end(); child.emit('close', 0); });
+      queueMicrotask(() => {
+        if (code) child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+        const stream = code ? child.stderr : child.stdout;
+        stream.end(output);
+        child.emit('close', code);
+      });
     });
+    queueMicrotask(() => child.emit('spawn'));
     return child;
   };
 }
@@ -76,6 +82,55 @@ test('invoke reports bootstrap errors and rejects unknown actions before spawnin
   const options = { spawn: fakeSpawn('{"error":"deployment conflict"}\n', captured), files: { 'checkpoint.py': '', 'disk.py': '', 'worker.py': '' }, bootstrap: '' };
   await assert.rejects(transport.invoke(target, { action: 'prepare' }, options), /deployment conflict/);
   await assert.rejects(transport.invoke(target, { action: 'execute_shell' }, options), /action/);
+});
+
+test('Windows retries a missing SSH executable using installed Git for Windows with the same strict arguments', async context => {
+  const previous = process.env.ProgramFiles;
+  process.env.ProgramFiles = path.win32.join('Q:\\', 'GPUBackfill fixture');
+  context.after(() => {
+    if (previous === undefined) delete process.env.ProgramFiles;
+    else process.env.ProgramFiles = previous;
+  });
+  const installed = path.win32.join(process.env.ProgramFiles, 'Git', 'usr', 'bin', 'ssh.exe');
+  context.mock.method(fs, 'existsSync', name => name === installed);
+  const calls = [];
+  const captured = {};
+  const spawnSSH = (command, args, options) => {
+    calls.push({ command, args });
+    if (command === installed) return fakeSpawn('{"ok":true}', captured)(command, args, options);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough();
+    child.kill = () => {};
+    queueMicrotask(() => {
+      child.emit('error', Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' }));
+      child.emit('close', -1);
+    });
+    return child;
+  };
+  assert.deepEqual(await transport.invoke(target, { action: 'status' }, { platform: 'win32', spawn: spawnSSH }), { ok: true });
+  assert.deepEqual(calls.map(call => call.command), ['ssh', installed]);
+  assert.deepEqual(calls[0].args, calls[1].args);
+  assert.ok(calls[1].args.includes('StrictHostKeyChecking=yes'));
+  assert.equal(captured.payload.request.action, 'status');
+});
+
+test('a failed SSH exchange reports uncertain submission and never starts another connection', async () => {
+  const captured = {};
+  let calls = 0;
+  await assert.rejects(transport.invoke(target, { action: 'submit', job: { job_id: 'job-1' } }, {
+    platform: 'win32',
+    spawn: (...args) => {
+      calls++;
+      return fakeSpawn('connection reset during SSH exchange', captured, 255)(...args);
+    }
+  }), error => {
+    assert.equal(error.code, 'transport_closed');
+    assert.equal(error.requestState, 'unknown');
+    assert.match(error.message, /connection reset.*gpu_status/s);
+    return true;
+  });
+  assert.equal(calls, 1);
+  assert.equal(captured.payload.request.job.job_id, 'job-1');
 });
 
 const repo = path.resolve(__dirname, '../..');

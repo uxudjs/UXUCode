@@ -22,6 +22,7 @@ MARGIN_MIB = 1024
 STARTUP_TIMEOUT_SECONDS = 60
 PRODUCT = {'product': 'GPUBackfill', 'state_version': 2}
 TERMINAL = {'completed', 'failed', 'cancelled', 'needs_verification'}
+STORAGE_CHANGED = {'disk_filesystem_changed', 'disk_write_directory_changed'}
 JOB_FIELDS = {'job_id', 'command', 'cwd', 'memory_mib', 'max_runtime_seconds',
               'resume', 'multi_gpu', 'host_memory_mib', 'disk'}
 
@@ -89,15 +90,16 @@ def _boot_id():
 
 def _read(path):
     path = _path(path)
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError('expected a regular JSON file')
-    descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
-        after = os.fstat(stream.fileno())
-        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            raise ValueError('file changed while opening')
-        return json.load(stream)
+    for _ in range(2):
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError('expected a regular JSON file')
+        descriptor = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+            after = os.fstat(stream.fileno())
+            if (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino):
+                return json.load(stream)
+    raise ValueError('file changed while opening')
 
 
 def _write(path, value, exclusive=False):
@@ -278,6 +280,11 @@ def validate_job(job, root, queue):
 def _active(base):
     result = []
     for path in sorted((base / 'state/reservations').glob('*.json')):
+        # A released UUID is never reused. Only parse records whose lease is still held.
+        probe = _lock(path.with_suffix('.lock'), shared=True, existing=True)
+        if probe is not None:
+            probe.close()
+            continue
         value = _read(path)
         required = {'version', 'reservation_id', 'job_id', 'attempt', 'gpus', 'exclusive',
                     'host_memory_mib', 'disk', 'pgid'}
@@ -298,11 +305,7 @@ def _active(base):
         disk.validate_state(value['disk'])
         if value['pgid'] is not None and (type(value['pgid']) is not int or value['pgid'] <= 0):
             raise ValueError('invalid reservation process group')
-        probe = _lock(path.with_suffix('.lock'), shared=True, existing=True)
-        if probe is None:
-            result.append(value)
-        else:
-            probe.close()
+        result.append(value)
     groups = [r['pgid'] for r in result if r['pgid'] is not None]
     if len(groups) != len(set(groups)):
         raise ValueError('ambiguous reservation process group')
@@ -342,12 +345,13 @@ def _usage(card, reservations, allow_external):
 
 
 class Reservation:
-    def __init__(self, base, record, gpu_locks, slot_lock):
+    def __init__(self, base, record, gpu_locks, slot_lock, write_directories):
         self.base, self.record = base, record
         self.uuids = [g['uuid'] for g in record['gpus']]
         self.gpu_locks, self.slot_lock = gpu_locks, slot_lock
         self.path = base / 'state/reservations' / (record['reservation_id'] + '.json')
         self.pending_disk = None
+        self.write_directories = write_directories
 
     @property
     def fds(self):
@@ -373,16 +377,22 @@ class Reservation:
         return True
 
 
-def _capacities(request, sample, active):
+def _capacities(request, sample, active, note_wait=None):
     if _inventory(sample['gpus']) != request['inventory_id']:
         raise ValueError('hardware inventory changed; select again')
     if (_number(sample['host_memory_mib']) - sum(r['host_memory_mib'] for r in active)
             < request['host_memory_mib']):
+        if note_wait is not None:
+            note_wait('host_memory_mib_headroom')
         return []
     if (_number(sample['disk_free_mib']) - sum(disk.total(r['disk']) for r in active)
             < disk.total(request['disk'])):
+        if note_wait is not None:
+            note_wait('disk_free_mib_headroom')
         return []
     if any(disk.conflicts(request['disk']['paths'], r['disk']['paths']) for r in active):
+        if note_wait is not None:
+            note_wait('disk_write_path_reserved')
         return []
     result = []
     for card in sample['gpus']:
@@ -410,11 +420,18 @@ def _capacities(request, sample, active):
     return sorted(result, key=lambda item: (-item[1], item[0]['uuid']))
 
 
-def acquire(root, request, attempt, disk_state=None):
+def acquire(root, request, attempt, disk_state=None, *, note_wait=None):
     base = _base(root, create=True)
+    wait_reasons = []
+
+    def blocked(reason):
+        if note_wait is not None:
+            note_wait(wait_reasons[0] if wait_reasons else reason)
+        return None
+
     gate = _lock(base / 'locks/admission.lock')
     if gate is None:
-        return None
+        return blocked('admission_gate_busy')
     handles, slot = [], None
     try:
         basis = disk.prepare(Path(root), request['disk'])
@@ -423,7 +440,8 @@ def acquire(root, request, attempt, disk_state=None):
         effective = disk_state or disk.initial(request['disk'], request['disk_basis'])
         disk.validate_state(effective)
         request = dict(request, disk=effective)
-        candidates = _capacities(request, snapshot(root), _active(base))
+        write_directories = disk.directory_identities(root, effective['paths'], effective['filesystem'])
+        candidates = _capacities(request, snapshot(root), _active(base), wait_reasons.append)
         budgets = ([request['memory_mib']] if request['gpu_count'] == 1
                    else request['multi_gpu']['memory_mib_per_gpu'])
         chosen = [None] * len(budgets)
@@ -433,23 +451,23 @@ def acquire(root, request, attempt, disk_state=None):
                             and (request.get('multi_gpu') is None
                                  or card['name'] in request['multi_gpu']['compatible_models'])), None)
             if matched is None:
-                return None
+                return blocked('no_admitted_GPU')
             chosen[rank] = dict(uuid=matched[0]['uuid'], memory_mib=budget)
         for card in sorted(chosen, key=lambda g: g['uuid']):
             stream = _lock(base / 'locks' / (card['uuid'] + '.lock'), shared=request['resume']['enabled'])
             if stream is None:
-                return None
+                return blocked('GPU_lease_busy')
             handles.append(stream)
-        fresh = {c['uuid']: free for c, free in _capacities(request, snapshot(root), _active(base))}
+        fresh = {c['uuid']: free for c, free in _capacities(request, snapshot(root), _active(base), wait_reasons.append)}
         if any(fresh.get(g['uuid'], -1) < g['memory_mib'] for g in chosen):
-            return None
+            return blocked('GPU_capacity_changed')
         identifier = uuid.uuid4().hex
         slot = _lock(base / 'state/reservations' / (identifier + '.lock'))
         record = dict(version=2, reservation_id=identifier, job_id=request['job_id'], attempt=attempt,
                       gpus=chosen, exclusive=not request['resume']['enabled'], pgid=None,
                       host_memory_mib=request['host_memory_mib'], disk=dict(effective, sequence=0))
         _write(base / 'state/reservations' / (identifier + '.json'), record, exclusive=True)
-        reservation = Reservation(base, record, handles, slot)
+        reservation = Reservation(base, record, handles, slot, write_directories)
         handles, slot = [], None
         return reservation
     finally:
@@ -459,6 +477,15 @@ def acquire(root, request, attempt, disk_state=None):
 
 
 def _pressure(root, request, reservation):
+    effective_disk = reservation.record['disk']
+    if disk.filesystem(root) != effective_disk['filesystem']:
+        return 'disk_filesystem_changed'
+    try:
+        directories = disk.directory_identities(root, effective_disk['paths'], effective_disk['filesystem'])
+    except disk.WriteDirectoryChanged:
+        return 'disk_write_directory_changed'
+    if directories != reservation.write_directories:
+        return 'disk_write_directory_changed'
     sample = snapshot(root)
     if _inventory(sample['gpus']) != request['inventory_id']:
         return 'hardware_inventory_changed'
@@ -467,8 +494,6 @@ def _pressure(root, request, reservation):
         return 'reservation_missing'
     if _number(sample['host_memory_mib']) < sum(r['host_memory_mib'] for r in active):
         return 'host_memory_mib_headroom'
-    if disk.filesystem(root) != reservation.record['disk']['filesystem']:
-        return 'disk_filesystem_changed'
     if _number(sample['disk_free_mib']) < sum(disk.total(r['disk']) for r in active):
         return 'disk_free_mib_headroom'
     cards = {g['uuid']: g for g in sample['gpus']}
@@ -491,8 +516,9 @@ def _pressure(root, request, reservation):
     return None
 
 
-def _disk_status(root, reservation=None):
-    active = _active(_base(root))
+def _disk_status(root, reservation=None, active=None):
+    if active is None:
+        active = _active(_base(root))
     return dict(sampled_at=time.time(), free_mib=shutil.disk_usage(str(root)).free / disk.MIB,
                 reserved_mib=sum(disk.total(r['disk']) for r in active),
                 effective=_disk_view(reservation.record['disk']) if reservation else None)
@@ -531,6 +557,8 @@ def _disk_update(root, request, reservation, attempt):
             raise ValueError('stale disk update sequence')
         accepted, reason, candidate = False, None, None
         try:
+            if disk.directory_identities(root, state['paths'], state['filesystem']) != reservation.write_directories:
+                raise disk.WriteDirectoryChanged('disk write directory was replaced')
             candidate = disk.revise(state, request['disk'], {k: report[k] for k in ('growth_mib', 'checkpoint_mib', 'progress')})
             active = _active(reservation.base)
             if not any(r['reservation_id'] == reservation.record['reservation_id'] for r in active):
@@ -543,6 +571,8 @@ def _disk_update(root, request, reservation, attempt):
                 reservation.pending_disk = candidate
             else:
                 accepted = True
+        except disk.WriteDirectoryChanged:
+            reason = 'disk_write_directory_changed'
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             reason = str(error)
         effective = candidate if accepted else dict(state, sequence=sequence)
@@ -553,6 +583,8 @@ def _disk_update(root, request, reservation, attempt):
             _write(stop, dict(reason='disk_update_denied: ' + str(reason)), exclusive=not stop.exists())
         _write(response_path, dict(identity, sequence=sequence, accepted=accepted, reason=reason,
                                    disk=effective, report_id=checkpoint.request_identity(report)))
+        if reason in STORAGE_CHANGED:
+            return reason
         return None if accepted else 'disk_update_denied: ' + str(reason)
     finally:
         gate.close()
@@ -582,6 +614,7 @@ def run_job(root, job_id, poll_interval=5):
     previous_signals, stopped = {}, []
     runtime, attempts = 0.0, 0
     disk_demand = None
+    gpu_retries, gpu_retry_after = 0, 0.0
     request = _read(job / 'request.json')
     request_id = checkpoint.request_identity(request)
     if _read(job / 'identity.json') != {'request_id': request_id} or request['job_id'] != job_id:
@@ -594,6 +627,7 @@ def run_job(root, job_id, poll_interval=5):
                  attempt=0, runtime_seconds=0, request_id=request_id)
 
     def update(status, reason=None, **details):
+        state.pop('detail', None)
         state.update(status=status, reason=reason, runtime_seconds=runtime, **details)
         try:
             state['disk'] = _disk_status(root, reservation)
@@ -622,13 +656,21 @@ def run_job(root, job_id, poll_interval=5):
                 update('waiting', 'queue_paused')
                 time.sleep(poll_interval)
                 continue
+            cooling = gpu_retry_after - time.monotonic()
+            if cooling > 0:
+                update('waiting_resume', 'GPU_pressure_cooldown')
+                time.sleep(min(poll_interval, cooling))
+                continue
             name = 'attempt-%04d' % (attempts + 1)
+            wait_reasons = []
             try:
-                reservation = acquire(root, request, name, disk_demand)
+                reservation = acquire(root, request, name, disk_demand, note_wait=wait_reasons.append)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 update('waiting', 'resource_or_ledger_unavailable', detail=str(error))
+                time.sleep(poll_interval)
+                continue
             if reservation is None:
-                update('waiting', 'no_admitted_GPU')
+                update('waiting', wait_reasons[0] if wait_reasons else 'no_admitted_GPU')
                 time.sleep(poll_interval)
                 continue
             if cancelled() or _paused(base, request['queue_id']):
@@ -645,6 +687,9 @@ def run_job(root, job_id, poll_interval=5):
             if launch_pressure:
                 reservation.close()
                 reservation = None
+                if launch_pressure in STORAGE_CHANGED:
+                    update('needs_verification', launch_pressure)
+                    return
                 update('waiting', launch_pressure)
                 time.sleep(poll_interval)
                 continue
@@ -714,20 +759,24 @@ def run_job(root, job_id, poll_interval=5):
             runtime += time.monotonic() - start
             disk_demand = reservation.pending_disk or reservation.record['disk']
             reservation.close()
-            if not reservation.released():
+            released = reservation.released()
+            receipt = dict(returncode=code, reason=reason if released else 'descendants_hold_leases', runtime_seconds=runtime)
+            _write(attempt / 'receipt.json', receipt, exclusive=True)
+            state['last_attempt'] = dict(receipt, attempt=attempts)
+            if not released:
                 # The reaped leader's PGID may be reused. Never signal it after wait().
-                _write(attempt / 'receipt.json', dict(returncode=code, reason='descendants_hold_leases',
-                                                      runtime_seconds=runtime), exclusive=True)
                 update('needs_verification', 'unmanaged_descendants_hold_leases')
                 return
             reservation = None
-            _write(attempt / 'receipt.json', dict(returncode=code, reason=reason, runtime_seconds=runtime), exclusive=True)
             child = None
             if cancelled() or reason == 'cancelled':
                 update('cancelled', 'cancelled')
                 return
             if reason == 'runtime_budget':
                 update('failed', 'runtime_budget')
+                return
+            if reason in STORAGE_CHANGED:
+                update('needs_verification', reason)
                 return
             if code == 0:
                 update('completed')
@@ -740,6 +789,11 @@ def run_job(root, job_id, poll_interval=5):
             if not retry:
                 update('failed', 'target_exit_%s' % code, returncode=code)
                 return
+            if reason == 'GPU_memory_headroom':
+                gpu_retries = min(gpu_retries + 1, 4)
+                gpu_retry_after = time.monotonic() + min(60, poll_interval * 2 ** gpu_retries)
+            else:
+                gpu_retries = 0
             update('waiting_resume', reason)
             time.sleep(poll_interval)
     except BaseException as error:
@@ -817,6 +871,7 @@ def dispatch(request, release_dir=None):
         queue_id = _id(request['queue_id']) if 'queue_id' in request else None
         job_id = _id(request['job_id']) if 'job_id' in request else None
         active = _active(base)
+        disk_status = _disk_status(root, active=active)
         paths = [base / 'queues' / (queue_id + '.json')] if queue_id else sorted((base / 'queues').glob('*.json'))
         for path in paths:
             queue = _queue(base, path.stem)
@@ -824,7 +879,22 @@ def dispatch(request, release_dir=None):
         directories = ([base / 'jobs' / job_id] if job_id else
                        sorted((base / 'jobs').iterdir()) if (base / 'jobs').exists() else [])
         for directory in directories:
-            value = _read(directory / 'status.json')
+            try:
+                value = _read(directory / 'status.json')
+            except FileNotFoundError:
+                if not directory.is_dir():
+                    continue
+                value = dict(job_id=directory.name, status='needs_verification', reason='submission_record_incomplete')
+                try:
+                    saved = _read(directory / 'request.json')
+                    identity = {'request_id': checkpoint.request_identity(saved)}
+                    if saved.get('job_id') == directory.name and _read(directory / 'identity.json') == identity:
+                        value.update(identity, queue_id=saved['queue_id'])
+                except (AttributeError, KeyError, OSError, ValueError):
+                    pass
+                if not queue_id or value.get('queue_id') == queue_id:
+                    jobs.append(value)
+                continue
             if queue_id and value['queue_id'] != queue_id:
                 continue
             if value['status'] not in TERMINAL:
@@ -862,9 +932,9 @@ def dispatch(request, release_dir=None):
                             lease.close()
             live = next((r for r in active if r['job_id'] == directory.name), None)
             if live is not None:
-                value = dict(value, disk=dict(sampled_at=time.time(), effective=_disk_view(live['disk'])))
+                value = dict(value, disk=dict(disk_status, effective=_disk_view(live['disk'])))
             jobs.append(value)
-        return dict(queues=queues, jobs=jobs, disk=_disk_status(root))
+        return dict(queues=queues, jobs=jobs, disk=disk_status)
     if action == 'cancel':
         directory = _path(base / 'jobs' / _id(request['job_id']), root, directory=True)
         job = _read(directory / 'request.json')

@@ -317,6 +317,61 @@ class Contracts(unittest.TestCase):
         status = worker.dispatch(dict(action='status', root=str(self.root), job_id='error'))['jobs'][0]
         self.assertEqual((status['status'], status['attempt']), ('failed', 1))
 
+    def test_gpu_pressure_cooldown_releases_lease_and_preserves_exit_receipt(self):
+        self.queue()
+        script = '''
+import os
+import sys
+import time
+from pathlib import Path
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+checkpoint = Checkpoint.from_environment()
+if os.environ['GPU_BACKFILL_RESUME'] == '1':
+    assert checkpoint.load_bytes() == (b'complete', {'step': 1})
+    sys.exit(0)
+stop = Path(os.environ['GPU_BACKFILL_STOP_FILE'])
+while not stop.exists():
+    time.sleep(0.01)
+checkpoint.save_bytes(b'complete', {'step': 1})
+sys.exit(75)
+'''
+        self.submit(self.request(command=[sys.executable, '-c', script], max_runtime_seconds=None,
+                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 2}))
+        write = worker._write
+        cooled = []
+
+        def observe(path, value, **kwargs):
+            if path.name == 'status.json' and value.get('reason') == 'GPU_pressure_cooldown':
+                self.assertFalse(worker._active(worker._base(self.root)))
+                cooled.append(value['last_attempt'])
+            write(path, value, **kwargs)
+
+        def gpu_pressure(root, request, reservation):
+            if reservation.record['attempt'] == 'attempt-0001' and reservation.record['pgid'] is not None:
+                return 'GPU_memory_headroom'
+
+        with mock.patch.object(worker, '_write', side_effect=observe), mock.patch.object(worker, '_pressure', side_effect=gpu_pressure):
+            worker.run_job(self.root, 'job', poll_interval=0.1)
+        self.assertTrue(cooled)
+        self.assertEqual(cooled[0]['reason'], 'GPU_memory_headroom')
+        self.assertEqual(cooled[0]['returncode'], 75)
+        status = worker.dispatch(dict(action='status', root=str(self.root), job_id='job'))['jobs'][0]
+        self.assertEqual((status['status'], status['attempt']), ('completed', 2))
+
+        self.submit(self.request(job_id='changed-disk', command=[sys.executable, '-c', script], max_runtime_seconds=None,
+                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 2}))
+
+        def changed_disk(root, request, reservation):
+            if reservation.record['pgid'] is not None:
+                return 'disk_write_directory_changed'
+
+        with mock.patch.object(worker, '_pressure', side_effect=changed_disk):
+            worker.run_job(self.root, 'changed-disk', poll_interval=0.1)
+        status = worker.dispatch(dict(action='status', root=str(self.root), job_id='changed-disk'))['jobs'][0]
+        self.assertEqual((status['status'], status['attempt']), ('needs_verification', 1))
+        self.assertEqual(status['last_attempt']['returncode'], 75)
+
     def test_detached_submission_and_worker_complete(self):
         self.queue()
         with mock.patch.object(worker.subprocess, 'Popen') as launch:
