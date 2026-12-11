@@ -57,6 +57,25 @@ test('parallel planning requires dependency declarations and routes a plan witho
   assert.deepEqual(calls, [{ action: 'plan', queue_id: 'shared', jobs }]);
 });
 
+test('host RAM calibration accepts a workload identity without accepting a declared RAM peak', async () => {
+  const { createHandler } = require(entry);
+  const handle = createHandler(async (_target, request) => request);
+  await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'host-memory-contract', version: '1' }
+  } });
+  const args = { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'shared', job: {
+    job_id: 'trial', command: ['python', 'work.py'], cwd: '/project', memory_mib: 1024, host_memory_mib: 4096,
+    max_runtime_seconds: 45, resume: { stop_protocol: 'checkpoint_exit_75', grace_seconds: 10 },
+    disk: { paths: ['/project/output'], growth_mib: 10, checkpoint_mib: 2, safety_mib: 1 }
+  } };
+  const invoke = (estimate) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+    name: 'gpu_submit', arguments: { ...args, job: { ...args.job, host_memory_estimate: estimate } }
+  } });
+  const estimate = { workload_key: 'a'.repeat(64), calibration: true };
+  assert.deepEqual((await invoke(estimate)).result?.structuredContent.job.host_memory_estimate, estimate);
+  assert.match((await invoke({ ...estimate, observed_peak_mib: 1 })).error?.message ?? '', /observed_peak_mib/);
+});
+
 test('schema validates nested budgets before any target execution', async () => {
   const { createHandler } = require(entry);
   let calls = 0;

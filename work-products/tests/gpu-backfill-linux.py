@@ -1,4 +1,5 @@
 """Isolated Linux contracts; run with the repository .venv Python, no GPU required."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -338,6 +339,177 @@ class Contracts(unittest.TestCase):
         self.assertGreater(prior['sampled_at'], 0)
         final = worker.dispatch(control)['jobs'][0]
         self.assertEqual((final['status'], final['last_attempt']['returncode']), ('completed', 0))
+
+    def calibrate_host(self, name='calibration', *, step=1, cap=1024, sampled_pss=None):
+        code = '''
+import os, sys, time
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from disk import DiskBudget
+block = bytearray(64 * 1024 * 1024)
+block[::4096] = b'x' * 16384
+DiskBudget.from_environment().reserve(8, 2, {'step': int(sys.argv[1])})
+time.sleep(0.8)
+'''
+        estimate = {'workload_key': 'a' * 64, 'calibration': True}
+        initial = self.submit(self.request(job_id=name, command=[sys.executable, '-c', code, str(step)],
+                                           host_memory_mib=cap, host_memory_estimate=estimate,
+                                           max_runtime_seconds=None, resume={'enabled': True}))
+        self.assertEqual(initial['host_memory']['estimate_mib'], cap)
+        telemetry = nullcontext() if sampled_pss is None else mock.patch.object(worker, '_host_usage_mib', return_value=sampled_pss)
+        with telemetry:
+            worker.run_job(self.root, name, poll_interval=.02)
+        job = self.root / '.gpubackfill' / 'jobs' / name
+        self.assertEqual(worker._read(job / 'status.json')['status'], 'completed')
+        return job
+
+    def test_host_estimate_uses_measured_same_workload_and_positive_progress(self):
+        self.queue()
+        self.calibrate_host('no-progress', step=0)
+        request = self.request(job_id='next', host_memory_mib=1024, max_runtime_seconds=None,
+                               host_memory_estimate={'workload_key': 'a' * 64}, resume={'enabled': True})
+        plan = dict(action='plan', root=str(self.root), queue_id='queue', jobs=[dict(job=request, depends_on=[])])
+        with mock.patch.object(worker, 'snapshot', return_value=dict(sample(), host_memory_mib=700)):
+            self.assertEqual(worker.dispatch(plan)['waiting'][0]['reason'], 'host_memory_mib_headroom')
+        job = self.calibrate_host()
+        with mock.patch.object(worker, 'snapshot', return_value=dict(sample(), host_memory_mib=700)):
+            planned = worker.dispatch(plan)['ready'][0]['host_memory']
+        queued = self.submit(request)['host_memory']
+        self.assertEqual((planned['estimate_mib'], queued['estimate_mib'], queued['limit_mib']), (512, 512, 1024))
+        self.assertGreaterEqual(queued['basis_peak_mib'], 64)
+        unrelated = dict(request, job_id='unrelated', host_memory_estimate={'workload_key': 'b' * 64})
+        self.assertEqual(self.submit(unrelated)['host_memory']['estimate_mib'], 1024)
+        wrong_progress = job / 'attempts/attempt-0001/disk-response.json'
+        response = worker._read(wrong_progress)
+        worker._write(wrong_progress, dict(response, report_id='0' * 64))
+        self.assertEqual(self.submit(dict(request, job_id='after-tamper'))['host_memory']['estimate_mib'], 1024)
+
+    def test_host_estimate_admits_within_headroom_and_keeps_the_native_hard_lease(self):
+        self.queue()
+        self.calibrate_host(cap=8192, sampled_pss=3200)
+        job = self.request(job_id='planned', host_memory_mib=8192, max_runtime_seconds=None,
+                           host_memory_estimate={'workload_key': 'a' * 64}, resume={'enabled': True})
+        plan = dict(action='plan', root=str(self.root), queue_id='queue', jobs=[dict(job=job, depends_on=[])])
+        base = self.root / '.gpubackfill'
+        with mock.patch.object(worker, 'snapshot', return_value=dict(sample(), host_memory_mib=6144)):
+            self.assertEqual(worker.dispatch(plan)['ready'][0]['host_memory']['estimate_mib'], 4096)
+            self.assertEqual(self.submit(job)['host_memory']['estimate_mib'], 4096)
+            single_try = dict(job, job_id='single-try', resume=dict(job['resume'], max_restarts=0))
+            view = worker.dispatch(dict(plan, jobs=[dict(job=single_try, depends_on=[])]))
+            self.assertEqual(view['waiting'][0]['reason'], 'host_memory_mib_headroom')
+            self.assertEqual(self.submit(single_try)['host_memory']['estimate_mib'], 8192)
+            saved, request_id = worker._job_request(base / 'jobs/planned', 'planned')
+            self.assertIsNone(worker.acquire(self.root, saved, 'attempt-0001'))
+            allocation = dict(saved, host_admission_mib=4096, host_request_id=request_id)
+            reservation = worker.acquire(self.root, allocation, 'attempt-0001')
+            self.assertIsNotNone(reservation)
+            self.addCleanup(reservation.close)
+            self.assertEqual(worker._read(reservation.path)['host_memory_mib'], 8192)
+            self.assertIsNone(worker._pressure(self.root, allocation, reservation))
+            active = worker._active(base)
+            self.assertEqual(reservation.host_sample['remaining_reserved_mib'], 4096)
+            observed = dict(sample(), host_memory_mib=6144, host_resident_mib={active[0]['reservation_id']: 5000})
+            with mock.patch.object(worker, '_sample_for_admission', return_value=observed):
+                budget = worker._host_reservations(*worker._admission_inputs(self.root, base))
+            self.assertEqual((budget['resident_credit_mib'], budget['remaining_reserved_mib']), (4096, 0))
+            reservation.path.with_suffix('.host-budget').unlink()
+            self.assertEqual(worker._pressure(self.root, allocation, reservation), 'host_memory_mib_headroom')
+
+    def test_host_estimate_fallback_requires_controlled_exit_and_survives_recovery(self):
+        self.queue()
+        self.calibrate_host()
+        code = '''
+import os, sys, time
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+cp = Checkpoint.from_environment()
+if cp.resume:
+    assert cp.load_bytes() == (b'progress', {'step': 2})
+    time.sleep(0.6)
+    assert not cp.stopping
+    sys.exit(0)
+if sys.argv[1] == 'no-retry':
+    time.sleep(0.6)
+    assert not cp.stopping
+    sys.exit(0)
+deadline = time.monotonic() + 12
+while not cp.stopping and time.monotonic() < deadline:
+    time.sleep(0.02)
+if not cp.stopping:
+    sys.exit(8)
+if sys.argv[1] == 'missing':
+    sys.exit(75)
+if sys.argv[1] == 'hard':
+    time.sleep(0.4)
+cp.exit_if_requested(lambda: cp.save_bytes(b'progress', {'step': 2}))
+'''
+        base = self.root / '.gpubackfill'
+        inspect = worker._pressure
+        for mode in ('verified', 'last-attempt', 'missing', 'hard', 'no-retry'):
+            with self.subTest(mode=mode):
+                job = base / 'jobs' / mode
+                payload = self.request(job_id=mode, command=[sys.executable, '-c', code, mode], host_memory_mib=1024,
+                                       host_memory_estimate={'workload_key': 'a' * 64}, max_runtime_seconds=None,
+                                       resume={'enabled': True, 'max_restarts': int(mode != 'no-retry'), 'grace_seconds': 5})
+                self.assertEqual(self.submit(payload)['host_memory']['estimate_mib'], 1024 if mode == 'no-retry' else 512)
+                attempt = job / 'attempts/attempt-0001'
+
+                def pss(_pid):
+                    if mode == 'last-attempt' and not (job / 'attempts/attempt-0002').exists():
+                        return 128
+                    return 1200 if mode == 'hard' and (attempt / 'STOP').exists() else 768
+
+                def pressure(root, request, reservation):
+                    reason = inspect(root, request, reservation)
+                    if mode == 'last-attempt' and reservation.record['pgid'] and reservation.record['attempt'] == attempt.name:
+                        return reason or 'host_memory_critical'
+                    return reason
+
+                if mode in ('verified', 'last-attempt'):
+                    real_sleep = time.sleep
+
+                    def park_after_settlement(seconds):
+                        if worker._read(job / 'status.json')['status'] == 'waiting_resume':
+                            os._exit(0)
+                        real_sleep(seconds)
+
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            with mock.patch.object(worker.time, 'sleep', side_effect=park_after_settlement), \
+                                    mock.patch.object(worker, '_pressure', side_effect=pressure), \
+                                    mock.patch.object(worker, '_host_usage_mib', side_effect=pss):
+                                worker.run_job(self.root, mode, poll_interval=.02)
+                        finally:
+                            os._exit(1)
+                    self.assertEqual(os.waitpid(pid, 0)[1], 0)
+                    prior = worker._read(job / 'status.json')
+                    self.assertEqual(prior['host_memory']['estimate_mib'], 1024)
+                    receipt = (attempt / 'receipt.json').read_bytes()
+                    control = dict(action='recover', root=str(self.root), job_id=mode, attempt=1,
+                                   request_id=prior['request_id'], recovery_confirmed=True)
+                    with mock.patch.object(worker.subprocess, 'Popen') as launch:
+                        self.assertEqual(worker.dispatch(control)['next_attempt'], 2)
+                        launch.assert_called_once()
+                    with mock.patch.object(worker, '_host_usage_mib', side_effect=pss):
+                        worker.run_job(self.root, mode, poll_interval=.02, recovery_attempt=1)
+                    state = worker._read(job / 'status.json')
+                    self.assertEqual((state['status'], state['attempt'], state['request_id']),
+                                     ('completed', 2, prior['request_id']))
+                    self.assertEqual(state['host_memory']['source'],
+                                     'hard_cap_after_overrun' if mode == 'verified' else 'hard_cap_without_retry')
+                    self.assertEqual(state['last_host_sample']['estimate_mib'], 1024)
+                    self.assertEqual((attempt / 'receipt.json').read_bytes(), receipt)
+                else:
+                    with mock.patch.object(worker, '_host_usage_mib', side_effect=pss):
+                        worker.run_job(self.root, mode, poll_interval=.02)
+                    state = worker._read(job / 'status.json')
+                    expected = {'missing': ('needs_verification', 'checkpoint_stop_unverified'),
+                                'hard': ('failed', 'host_memory_budget_exceeded'),
+                                'no-retry': ('completed', None)}
+                    self.assertEqual((state['status'], state['reason']), expected[mode])
+                    if mode == 'no-retry':
+                        self.assertFalse((attempt / 'STOP').exists())
+                    self.assertFalse((job / 'attempts/attempt-0002').exists())
 
     def test_host_memory_budget_uses_the_live_process_group(self):
         queue = self.queue()['queue']

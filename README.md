@@ -116,6 +116,8 @@ cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
 
 多项作业可先用 `gpu_plan` 在已确认的队列上规划。`jobs` 中每项提供与上例相同结构的 `job` 和 `depends_on`，独立作业填 `[]`。告诉 AI 各项依赖与共用输出，再按 `ready` 提交获准的并行作业。主机 RAM 准入只抵扣能验证的已驻留匿名内存，其他用量保留原预留。
 
+主机 RAM 可选 `host_memory_estimate.workload_key`，复用同负载及硬件的可信进程组 PSS。明确授权的校准填 `calibration: true`，按 `host_memory_mib` 硬上限运行，并在代表阶段提交正进度的 `DiskBudget.reserve` 回执。缺少可复用量测或重试额度时按硬上限准入。超出预估后，只有同次 STOP、有效断点和退出码 75 都成立且预算充足时，才按原硬上限续跑。
+
 | 状态 | 如何查看 |
 |---|---|
 | `waiting`、`waiting_resume` | 查看 `reason` 区分 RAM、显存和锁忙。`last_admission_sample` 带有最近有效检查的时间，`last_attempt` 保存上一尝试的退出回执。控制端断线后，Linux worker 继续排队和执行。 |
@@ -274,6 +276,8 @@ cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
 
 多項工作可先用 `gpu_plan` 在已確認的佇列上規劃。`jobs` 中每項提供與上例相同結構的 `job` 和 `depends_on`，獨立工作填 `[]`。告訴 AI 各項依賴與共用輸出，再按 `ready` 提交獲准的並行工作。主機 RAM 准入只抵扣可驗證的已駐留匿名記憶體，其餘用量保留原預留。
 
+主機 RAM 可選用 `host_memory_estimate.workload_key`，重用相同負載與硬體的可信程序群組 PSS。明確授權的校準填 `calibration: true`，按 `host_memory_mib` 硬上限執行，並在代表性階段用 `DiskBudget.reserve` 提交正進度回執。沒有可重用量測或重試額度時按硬上限准入。超出預估後，須有同次 STOP、有效斷點、退出碼 75 及剩餘預算，才會用原硬上限續跑。
+
 | 狀態 | 如何查看 |
 |---|---|
 | `waiting`、`waiting_resume` | 查看 `reason` 區分 RAM、顯存和鎖忙。`last_admission_sample` 帶有最近有效檢查的時間，`last_attempt` 保存上一次嘗試的退出回執。控制端斷線後，Linux worker 繼續排隊與執行。 |
@@ -431,6 +435,8 @@ For an unknown peak, submit at the authorized `memory_mib` cap or run a separate
 After the host loads the updated MCP, the next call to an existing project synchronizes the server runtime. Running workers continue their jobs. Automatic continuation uses the original authorization and budgets. It requires proof the job never started or a matching STOP record, exit code 75 and a valid checkpoint from the same attempt.
 
 Use `gpu_plan` on the confirmed queue to plan several jobs. Each entry in `jobs` contains a `job` with the same fields as the example above and a `depends_on` list. Use `[]` for independent jobs. Share dependencies and common outputs with the AI, then submit the authorized `ready` group. Host RAM admission credits verified anonymous resident memory against existing reservations.
+
+Use `host_memory_estimate.workload_key` to opt in to host RAM estimates from verified process-group PSS for the same workload and hardware. An approved calibration can set `calibration: true` to start at the `host_memory_mib` cap and report positive progress via `DiskBudget.reserve` after representative work. Admission uses the hard cap when valid measurements or retry budget are unavailable. An estimate overrun can resume at the original cap when a matching STOP, valid checkpoint, exit code 75 and remaining budgets are recorded.
 
 | Status | What to check |
 |---|---|

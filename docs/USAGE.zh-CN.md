@@ -135,6 +135,10 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 主机 RAM 准入用 `MemAvailable` 核算新任务额度、现有租约未使用的预留和 256 MiB 紧急下限。只有与租约及 PID 启动身份匹配的进程组首进程，且两次采样均确认的常驻匿名内存才抵扣预留。旧 worker、文件映射及无法验证的用量按原额度保留。`gpu_plan.host_memory` 和 `last_admission_sample.host_memory` 可核对准入计账。运行中按进程组的比例常驻内存（PSS）核查硬上限，`last_host_sample` 记录实测。可用 RAM 耗尽或持续 15 秒低于 256 MiB 时，走独立的紧迫停止流程。强制退出和前次尝试的断点不能触发自动重试。
 
+共享任务可提供 `job.host_memory_estimate: {workload_key, calibration?}`。负载键须涵盖模型、数据形状、运行环境和并行方式。另行授权的试跑可加 `calibration: true`，以原 RAM 硬上限运行。用 `DiskBudget.reserve` 在代表性阶段提交正进度回执，并让 worker 在回执写入后采样。可复用证据须来自同负载及所选硬件的首个尝试，并具备真实进程组 PSS、相符的进度回执及正常退出。
+
+估算在有效峰值上加 25% 或 256 MiB 的较大值，向上取整至 256 MiB，受 `host_memory_mib` 限制。缺少证据、零重试和最后一次尝试按硬上限准入。`gpu_status` 的 `host_memory` 显示依据峰值、预留和实测，`last_admission_sample` 显示驻留抵扣。`host_memory_estimate_exceeded` 停存期间仍检查硬上限。只有同次 STOP、有效断点、退出码 75 及原有剩余预算同时满足时，才以原硬上限续跑。
+
 支持恢复的任务需通过 STOP 文件、checkpoint 目录、请求/attempt 身份及 resume 路径协作；完整保存后以退出码 75 让路。多卡任务自行保证全部 rank 一致保存，内容完整性校验不证明训练状态语义完整。`gpu_status` 查询状态，`gpu_cancel` 只取消自己的指定任务，`gpu_queue_control` 暂停/恢复队列；暂停阻止新启动，外部任务不被停止。队列、日志和断点持久化，关闭聊天或 SSH 断连后继续后台执行；worker 被硬杀或服务器重启后需核验，不静默从零重训。
 
 `command[0]` 须是现有可执行文件的绝对路径，Python 任务使用项目既有解释器。适配任务从 `GPU_BACKFILL_HELPER_DIR` 调用 `Checkpoint.from_environment()`、`load_bytes()`、`save_bytes(payload, {"step": n})` 和 `exit_if_requested(save_callback)`。任务自行保存和恢复模型、优化器、数据游标等全部状态。共享 `resume` 可指定 `grace_seconds`（1–600）和 `max_restarts`。多卡用探测清单中不重复的完整型号填入 `multi_gpu.compatible_models`。

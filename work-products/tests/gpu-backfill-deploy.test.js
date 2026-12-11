@@ -215,7 +215,7 @@ test('the next status syncs an owned project and an older controller cannot repl
   const item = fixture();
   const old = runtime();
   const current = runtime(2);
-  current['worker.py'] = "RUNTIME_VERSION = '5.8.0'\n" + current['worker.py'];
+  current['worker.py'] = "RUNTIME_VERSION = '5.9.0'\n" + current['worker.py'];
   assert.equal(rpc(item, 'prepare', old).updated, true);
   const pointer = path.join(item.directory, '.gpubackfill/current.json');
   const latest = rpc(item, 'status', current);

@@ -3,7 +3,7 @@
 
 const { invoke } = require('./transport');
 
-const VERSION = '5.8.0';
+const VERSION = '5.9.0';
 const PROTOCOL_VERSION = '2025-11-25';
 const MAX_FRAME = 1024 * 1024;
 const STOP_PROTOCOL = 'checkpoint_exit_75';
@@ -33,6 +33,10 @@ const job = object({
     ] },
   multi_gpu: object({ sharding_supported: { const: true }, gpu_count: { ...positive, minimum: 2 }, memory_mib_per_gpu: { type: 'array', items: positive, minItems: 2 }, compatible_models: { type: 'array', items: text, minItems: 1, uniqueItems: true } }, ['sharding_supported', 'gpu_count', 'memory_mib_per_gpu', 'compatible_models']),
   host_memory_mib: positive,
+  host_memory_estimate: object({
+    workload_key: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Identity of the workload, input sizes, runtime and parallelism.' },
+    calibration: { const: true, description: 'Use the authorized host RAM cap for a separately approved calibration run.' }
+  }, ['workload_key']),
   gpu_memory_pool_mib_per_gpu: { type: 'array', items: positive, minItems: 1,
     description: 'Opt-in MiB per allocated GPU in CUDA device order, bounded by each declared peak. The training process must honor GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU.' },
   disk: object({ paths: { type: 'array', items: { ...text, pattern: '^/[^\u0000]*$' }, minItems: 1, uniqueItems: true },
@@ -46,7 +50,7 @@ const definitions = [
   ['gpu_prepare', 'prepare', 'Upload and verify the bundled Linux worker in the selected project, using immutable releases and an atomic active-version pointer. Does not start jobs or restart existing workers.', {}, []],
   ['gpu_create_queue', 'create_queue', 'After the user chooses cards, persist a queue bound to their exact GPU UUID set and current inventory_id. Expands neither all-cards nor new hardware automatically. External-task sharing defaults to true. Prepares the bundled worker if needed.', { queue_id: identifier, gpu_uuids: { type: 'array', items: text, minItems: 1, uniqueItems: true }, inventory_id: text, selection_confirmed: { const: true }, allow_external: { type: 'boolean', default: true } }, ['queue_id', 'gpu_uuids', 'inventory_id', 'selection_confirmed']],
   ['gpu_plan', 'plan', 'Plan concurrent admission for proposed new jobs on a confirmed queue using current GPU, host memory, disk, dependencies and reservations. Supply depends_on for each job, empty for independent jobs. Returns suggested ready placements and reasons to wait. Use gpu_submit for each authorized ready job.', { queue_id: identifier, jobs: { type: 'array', items: plannedJob, minItems: 1, maxItems: 32 } }, ['queue_id', 'jobs']],
-  ['gpu_submit', 'submit', 'Submit an authorized argv command with time, GPU, host memory and task-specific disk budgets. Starts a detached Linux worker. ' + resumeRequired + ' Shared retries require a worker STOP, a complete checkpoint from that attempt, a clean exit 75 and remaining budgets. Homogeneous single-GPU queues support memory_estimate with a workload key and measured process-group peak or verified history, within memory_mib. A measurement trial requires its own authorized command and budgets. Managed write paths are exclusive directories on the same supported filesystem. Adapted tasks use disk.DiskBudget.reserve before extra writes and exact allocated-file receipts to reduce growth reservations. Multi-GPU requires existing sharding and explicit compatible models.', { queue_id: identifier, job }, ['queue_id', 'job']],
+  ['gpu_submit', 'submit', 'Submit an authorized argv command with time, GPU, host memory and task-specific disk budgets. Starts a detached Linux worker. ' + resumeRequired + ' Shared retries require a worker STOP, a complete checkpoint from that attempt, a clean exit 75 and remaining budgets. Homogeneous single-GPU queues support memory_estimate with a workload key and measured process-group peak or verified history, within memory_mib. Shared jobs can opt into host_memory_estimate to reuse verified process-group PSS from matching runs with progress. The host_memory_mib field is the hard limit. Measurement trials require their own authorized commands and budgets. Managed write paths are exclusive directories on the same supported filesystem. Adapted tasks use disk.DiskBudget.reserve before extra writes and exact allocated-file receipts to reduce growth reservations. Multi-GPU requires existing sharding and explicit compatible models.', { queue_id: identifier, job }, ['queue_id', 'job']],
   ['gpu_status', 'status', 'Inspect persisted jobs, queues and the active release. On an existing deployment, synchronize the runtime and continue provably unstarted or safely checkpointed older jobs within their original authorization. Optional queue_id and job_id filter results.', { queue_id: identifier, job_id: identifier }, []],
   ['gpu_recover', 'recover', 'After explicit user approval, recover the original job using its request ID and attempt from gpu_status. Use attempt 0 only for a verifiably unstarted submission. A positive attempt requires verified STOP, exit 75 and a checkpoint. Recovery rechecks leases, evidence and remaining budgets before launching and deduplicates repeat confirmations.', { job_id: identifier, request_id: { type: 'string', pattern: '^[a-f0-9]{64}$' }, attempt: nonnegative, recovery_confirmed: { const: true } }, ['job_id', 'request_id', 'attempt', 'recovery_confirmed']],
   ['gpu_cancel', 'cancel', 'Cancel only the specified GPUBackfill job. A running task receives its own STOP request and may be terminated after its grace period. Never signals external processes and never restarts a cancelled job.', { job_id: identifier }, ['job_id']],

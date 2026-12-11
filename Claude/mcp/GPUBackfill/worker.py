@@ -24,7 +24,7 @@ HOST_CRITICAL_SECONDS = 15
 STARTUP_TIMEOUT_SECONDS = 60
 PRESSURE_INSPECTION_TIMEOUT_SECONDS = 120
 PRODUCT = {'product': 'GPUBackfill', 'state_version': 2}
-RUNTIME_VERSION = '5.8.0'
+RUNTIME_VERSION = '5.9.0'
 TERMINAL = {'completed', 'failed', 'cancelled', 'needs_verification'}
 STORAGE_CHANGED = {'disk_filesystem_changed', 'disk_write_directory_changed'}
 RECOVERABLE_STOPS = ('GPU_memory_headroom', 'resource_or_ledger_unavailable: admission gate busy during inspection')
@@ -32,13 +32,16 @@ POOL_FIELD = 'gpu_memory_pool_mib_per_gpu'
 POOL_ENV = 'GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU'
 ESTIMATE_FIELD = 'memory_estimate'
 ESTIMATE_STOP = 'GPU_memory_estimate_exceeded'
+HOST_ESTIMATE_FIELD = 'host_memory_estimate'
+HOST_ESTIMATE_STOP = 'host_memory_estimate_exceeded'
+ESTIMATE_STOPS = (ESTIMATE_STOP, HOST_ESTIMATE_STOP)
 STOP_PROTOCOL = 'checkpoint_exit_75'
 RESUME_REQUIRED = f'Shared jobs require resume.stop_protocol="{STOP_PROTOCOL}". Use resume.enabled=false for an exclusive GPU.'
-CHECKPOINT_STOPS = (*RECOVERABLE_STOPS, ESTIMATE_STOP, 'host_memory_mib_headroom',
+CHECKPOINT_STOPS = (*RECOVERABLE_STOPS, *ESTIMATE_STOPS, 'host_memory_mib_headroom',
                     'host_memory_critical', 'disk_free_mib_headroom')
 QUEUED_RECOVERY = 'target_never_started'
 JOB_FIELDS = {'job_id', 'command', 'cwd', 'memory_mib', 'max_runtime_seconds',
-              'resume', 'multi_gpu', 'host_memory_mib', 'disk', POOL_FIELD, ESTIMATE_FIELD}
+              'resume', 'multi_gpu', 'host_memory_mib', 'disk', POOL_FIELD, ESTIMATE_FIELD, HOST_ESTIMATE_FIELD}
 
 
 class _InspectionPending(ValueError):
@@ -330,6 +333,14 @@ def validate_job(job, root, queue, *, sample=None):
             peak = estimate['observed_peak_mib']
             if type(peak) is not int or not 0 < peak <= job['memory_mib']:
                 raise ValueError('measured GPU memory peak must fit the authorized cap')
+    if HOST_ESTIMATE_FIELD in job:
+        estimate = job[HOST_ESTIMATE_FIELD]
+        if (not enabled or type(job['host_memory_mib']) is not int or not isinstance(estimate, dict)
+                or set(estimate) - {'workload_key', 'calibration'}
+                or not isinstance(estimate.get('workload_key'), str)
+                or not re.fullmatch(r'[a-f0-9]{64}', estimate['workload_key'])
+                or ('calibration' in estimate and estimate['calibration'] is not True)):
+            raise ValueError('host memory estimation requires a shared checkpoint job, an integer cap and a workload key')
     return result
 
 
@@ -448,6 +459,15 @@ def _leader_anon_mib(pid, start):
     return int(pss[1]) // 1024
 
 
+def _same_host_leader(identity):
+    if identity is None:
+        return False
+    try:
+        return _leader_start_ticks(identity['pid']) == identity['start_ticks']
+    except (OSError, ValueError):
+        return False
+
+
 def _sample_for_admission(root, base, active):
     sample = snapshot(root)
     observed_at = sample.get('host_observed_at')
@@ -492,17 +512,44 @@ def _sample_for_admission(root, base, active):
 def _admission_inputs(root, base, read_active=None):
     read_active = read_active or _active
     active = read_active(base)
-    sample = _sample_for_admission(root, base, active)
-    if sample.get('host_resident_mib') and read_active(base) != active:
+    sample = _admission_sample(root, base, active)
+    if (sample.get('host_resident_mib') or sample.get('host_estimates_mib')) and read_active(base) != active:
         raise _InspectionPending('reservation ledger changed during host memory inspection')
     return sample, active
 
 
+def _host_budget(request):
+    return request.get('host_admission_mib', request['host_memory_mib'])
+
+
+def _admission_sample(root, base, active):
+    sample = _sample_for_admission(root, base, active)
+    resident = sample.get('host_resident_mib', {})
+    estimates = {}
+    for record in active:
+        identifier = record['reservation_id']
+        if record['pgid'] is not None and identifier not in resident:
+            continue
+        try:
+            budget = _read(base / 'state/reservations' / (identifier + '.host-budget'))
+            job_id = record['job_id']
+            saved, request_id = _job_request(base / 'jobs' / job_id, job_id)
+            estimate = saved[HOST_ESTIMATE_FIELD]['estimate_mib']
+            if (type(estimate) is int and 0 < estimate < saved['host_memory_mib'] == record['host_memory_mib']
+                    and budget == dict(job_id=job_id, request_id=request_id, attempt=record['attempt'], estimate_mib=estimate)):
+                estimates[identifier] = estimate
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return dict(sample, host_estimates_mib=estimates)
+
+
 def _host_reservations(sample, active):
     resident = sample.get('host_resident_mib', {})
-    credit = sum(min(r['host_memory_mib'], resident.get(r['reservation_id'], 0)) for r in active)
+    estimates = sample.get('host_estimates_mib', {})
+    budgets = [(r['reservation_id'], estimates.get(r['reservation_id'], r['host_memory_mib'])) for r in active]
+    credit = sum(min(budget, resident.get(identifier, 0)) for identifier, budget in budgets)
     return dict(available_mib=_number(sample['host_memory_mib']), resident_credit_mib=credit,
-                remaining_reserved_mib=sum(r['host_memory_mib'] for r in active) - credit,
+                remaining_reserved_mib=sum(budget for _, budget in budgets) - credit,
                 emergency_floor_mib=HOST_CRITICAL_MIB)
 
 
@@ -517,6 +564,10 @@ class Reservation:
         self.gpu_peak_mib = 0
         self.host_pressure_since = None
         self.host_sample = None
+        self.host_admission_mib = record['host_memory_mib']
+        self.host_identity = None
+        self.host_peak_mib = self.host_verified_peak_mib = 0
+        self.host_progress = None
 
     @property
     def fds(self):
@@ -528,6 +579,7 @@ class Reservation:
         try:
             proof = dict(boot_id=_boot_id(), pid=pid, start_ticks=_leader_start_ticks(pid))
             _write(self.path.with_suffix('.host-identity'), proof, exclusive=True)
+            self.host_identity = proof
         except (OSError, ValueError):
             pass  # An unverified process retains its full host memory reservation.
         self.record = dict(self.record, pgid=pid)
@@ -551,7 +603,7 @@ def _capacities(request, sample, active, note_wait=None):
     if _inventory(sample['gpus']) != request['inventory_id']:
         raise ValueError('hardware inventory changed; select again')
     host = _host_reservations(sample, active)
-    host_required = request['host_memory_mib'] + host['remaining_reserved_mib']
+    host_required = _host_budget(request) + host['remaining_reserved_mib']
     if host['available_mib'] < max(host['emergency_floor_mib'], host_required):
         if note_wait is not None:
             note_wait('host_memory_mib_headroom')
@@ -682,8 +734,13 @@ def acquire(root, request, attempt, disk_state=None, *, note_wait=None, note_sam
         record = dict(version=2, reservation_id=identifier, job_id=request['job_id'], attempt=attempt,
                       gpus=chosen, exclusive=not request['resume']['enabled'], pgid=None,
                       host_memory_mib=request['host_memory_mib'], disk=dict(effective, sequence=0))
-        _write(base / 'state/reservations' / (identifier + '.json'), record, exclusive=True)
         reservation = Reservation(base, record, handles, slot, write_directories)
+        reservation.host_admission_mib = _host_budget(request)
+        if reservation.host_admission_mib < record['host_memory_mib']:
+            _write(reservation.path.with_suffix('.host-budget'),
+                   dict(job_id=record['job_id'], request_id=request['host_request_id'], attempt=attempt,
+                        estimate_mib=reservation.host_admission_mib), exclusive=True)
+        _write(reservation.path, record, exclusive=True)
         handles, slot = [], None
         report(None)
         return reservation
@@ -715,7 +772,7 @@ def _pressure(root, request, reservation):
     active = _inspection_active(reservation.base)
     group = reservation.record['pgid']
     admitting = group is None
-    sample = _sample_for_admission(root, reservation.base, active) if admitting else snapshot(root)
+    sample = _admission_sample(root, reservation.base, active) if admitting else snapshot(root)
     if _inventory(sample['gpus']) != request['inventory_id']:
         return 'hardware_inventory_changed'
     if _inspection_active(reservation.base) != active:
@@ -729,9 +786,19 @@ def _pressure(root, request, reservation):
         if host_available < max(host['emergency_floor_mib'], host['remaining_reserved_mib']):
             reason = 'host_memory_mib_headroom'
     else:
+        identity = reservation.host_identity if HOST_ESTIMATE_FIELD in request else None
+        measuring = _same_host_leader(identity)
         host_used = _host_usage_mib(group) if request.get('enforce_host_memory') else None
         host_limit = reservation.record['host_memory_mib']
         reservation.host_sample = dict(available_mib=host_available, used_mib=host_used, limit_mib=host_limit)
+        if HOST_ESTIMATE_FIELD in request and host_used is not None:
+            peak = math.ceil(host_used)
+            reservation.host_peak_mib = max(reservation.host_peak_mib, peak)
+            if measuring and _same_host_leader(identity):
+                reservation.host_verified_peak_mib = max(reservation.host_verified_peak_mib, peak)
+                if effective_disk['step'] > 0:
+                    reservation.host_progress = effective_disk['sequence'], effective_disk['step']
+            reservation.host_sample.update(estimate_mib=reservation.host_admission_mib, metric='process_group_pss')
         if host_used is not None and host_used > host_limit:
             return 'host_memory_budget_exceeded'
         if host_available >= HOST_CRITICAL_MIB:
@@ -742,6 +809,8 @@ def _pressure(root, request, reservation):
                 reservation.host_pressure_since = now
             if host_available == 0 or now - reservation.host_pressure_since >= HOST_CRITICAL_SECONDS:
                 reason = 'host_memory_critical'
+        if reason is None and host_used is not None and host_used > reservation.host_admission_mib:
+            reason = HOST_ESTIMATE_STOP
     if reason is None and _number(sample['disk_free_mib']) < sum(disk.total(r['disk']) for r in active):
         reason = 'disk_free_mib_headroom'
     cards = {g['uuid']: g for g in sample['gpus']}
@@ -946,6 +1015,95 @@ def _set_submission_estimate(base, job):
                                basis_peak_mib=peak or None, source=source)
 
 
+def _host_progress_receipt(attempt, identity):
+    response = _read(attempt / 'disk-response.json')
+    demand = disk.validate_state(response['disk'])
+    if (any(response.get(key) != value for key, value in identity.items()) or response.get('accepted') is not True
+            or response.get('reason') is not None or type(response.get('sequence')) is not int
+            or response['sequence'] != demand['sequence'] or demand['sequence'] <= 0 or demand['step'] <= 0):
+        raise ValueError('host memory measurement needs accepted progress from this attempt')
+    return response
+
+
+def _record_host_measurement(attempt, identity, reservation, receipt):
+    peak = reservation.host_verified_peak_mib
+    if not peak or peak != reservation.host_peak_mib or not reservation.host_progress:
+        return None
+    try:
+        progress = _host_progress_receipt(attempt, identity)
+        if (progress['sequence'], progress['disk']['step']) != reservation.host_progress:
+            return None
+        _write(attempt / 'host-observation.json', dict(identity, peak_mib=peak, process=reservation.host_identity,
+               reservation_id=reservation.record['reservation_id'], progress_id=checkpoint.request_identity(progress),
+               receipt_id=checkpoint.request_identity(receipt)), exclusive=True)
+        return peak
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _historical_host_peak(base, request):
+    workload = request[HOST_ESTIMATE_FIELD]['workload_key']
+    best = 0
+    for job in (base / 'jobs').iterdir():
+        try:
+            state = _read(job / 'status.json')
+            measured = state.get('host_memory', {})
+            peak = measured.get('verified_peak_mib')
+            if (state.get('status') != 'completed' or state.get('attempt') != 1
+                    or measured.get('workload_key') != workload or type(peak) is not int or peak <= best):
+                continue
+            prior, request_id = _job_request(job, job.name)
+            if (prior[HOST_ESTIMATE_FIELD]['workload_key'] != workload or state.get('request_id') != request_id
+                    or any(prior[key] != request[key] for key in ('inventory_id', 'gpu_uuids', 'gpu_count'))
+                    or not 0 < peak <= measured['limit_mib'] == prior['host_memory_mib']
+                    or not _completed_attempt(job, state)):
+                continue
+            attempt = job / 'attempts/attempt-0001'
+            identity = dict(job_id=job.name, request_id=request_id, attempt=attempt.name)
+            observed = _read(attempt / 'host-observation.json')
+            reservation_id = observed['reservation_id']
+            if not isinstance(reservation_id, str) or not re.fullmatch(r'[0-9a-f]{32}', reservation_id):
+                continue
+            ledger = base / 'state/reservations' / (reservation_id + '.json')
+            reservation = _read(ledger)
+            process = _read(ledger.with_suffix('.host-identity'))
+            progress = _host_progress_receipt(attempt, identity)
+            receipt = _read(attempt / 'receipt.json')
+            if (reservation['job_id'] == job.name and reservation['attempt'] == attempt.name
+                    and reservation['pgid'] == process['pid'] == state['target_pid']
+                    and reservation['host_memory_mib'] == prior['host_memory_mib']
+                    and reservation['disk'] == progress['disk']
+                    and observed == dict(identity, peak_mib=peak, process=process, reservation_id=reservation_id,
+                                         progress_id=checkpoint.request_identity(progress),
+                                         receipt_id=checkpoint.request_identity(receipt))):
+                best = peak
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return best
+
+
+def _set_host_estimate(base, request):
+    if HOST_ESTIMATE_FIELD not in request:
+        return
+    policy = request[HOST_ESTIMATE_FIELD]
+    cap = request['host_memory_mib']
+    peak = 0 if policy.get('calibration') else _historical_host_peak(base, request)
+    runtime = request['max_runtime_seconds']
+    resume = request['resume']
+    can_retry = resume['max_restarts'] > 0 and (runtime is None or runtime > resume['grace_seconds'] + 5)
+    # A measured peak above this request's cap can never justify a lower reservation.
+    estimate = min(cap, math.ceil(max(peak * 1.25, peak + 256) / 256) * 256) if peak and can_retry else cap
+    source = 'authorized_cap'
+    if peak:
+        source = 'matching_completed_jobs' if can_retry else 'hard_cap_without_retry'
+    request[HOST_ESTIMATE_FIELD] = dict(policy, estimate_mib=estimate, basis_peak_mib=peak or None,
+                                        source=source)
+
+
+def _host_memory_state(request):
+    return dict(request[HOST_ESTIMATE_FIELD], limit_mib=request['host_memory_mib'], observed_peak_mib=0)
+
+
 def _dependency_completed(base, job_id):
     try:
         job = _path(base / 'jobs' / job_id, base, directory=True)
@@ -967,9 +1125,12 @@ def _pack_jobs(jobs, sample, active):
         if unavailable:
             waiting.append(dict(job_id=job['job_id'], reason=reasons[0] if reasons else unavailable))
             continue
-        ready.append(dict(job_id=job['job_id'], gpus=gpus))
+        placement = dict(job_id=job['job_id'], gpus=gpus)
+        if HOST_ESTIMATE_FIELD in job:
+            placement['host_memory'] = _host_memory_state(job)
+        ready.append(placement)
         planned.append(dict(reservation_id='plan-' + job['job_id'], pgid=None, gpus=gpus,
-                            exclusive=not job['resume']['enabled'], host_memory_mib=job['host_memory_mib'],
+                            exclusive=not job['resume']['enabled'], host_memory_mib=_host_budget(job),
                             disk=job['disk']))
     return ready, waiting
 
@@ -1021,12 +1182,16 @@ def _plan_queue(root, base, request):
             waiting.append(dict(job_id=job_id, reason='runtime_budget'))
             continue
         _set_submission_estimate(base, job)
+        _set_host_estimate(base, job)
         budget = job.get(ESTIMATE_FIELD, {}).get('estimate_mib', job['memory_mib'])
-        eligible.append(dict(job, memory_mib=budget, disk=disk.initial(job['disk'], job['disk_basis'])))
+        allocation = dict(job, memory_mib=budget, disk=disk.initial(job['disk'], job['disk_basis']))
+        if HOST_ESTIMATE_FIELD in job:
+            allocation['host_admission_mib'] = job[HOST_ESTIMATE_FIELD]['estimate_mib']
+        eligible.append(allocation)
 
     constrained = sorted(eligible, key=lambda job: (-job['gpu_count'], job['resume']['enabled'],
                                                      -max(_gpu_budgets(job)), job['job_id']))
-    compact = sorted(eligible, key=lambda job: (sum(_gpu_budgets(job)), job['host_memory_mib'], job['job_id']))
+    compact = sorted(eligible, key=lambda job: (sum(_gpu_budgets(job)), _host_budget(job), job['job_id']))
     ready, short_on_resources = max((_pack_jobs(order, current, active) for order in (constrained, compact)),
                                     key=lambda plan: (len(plan[0]), sum(gpu['memory_mib'] for item in plan[0] for gpu in item['gpus'])))
     return dict(queue_id=queue['queue_id'], inventory_id=queue['inventory_id'], host_memory=_host_reservations(current, active), ready=ready,
@@ -1109,6 +1274,25 @@ def _recovery_source(job, request, identity):
                 or type(memory.get('observed_peak_mib')) is not int
                 or not 0 <= memory['observed_peak_mib'] <= request['memory_mib']):
             raise ValueError('invalid adaptive GPU memory state')
+    host_policy = request.get(HOST_ESTIMATE_FIELD)
+    if host_policy is not None:
+        host = state.get('host_memory')
+        cap = request['host_memory_mib']
+        starting = host_policy['estimate_mib']
+        if (not isinstance(host, dict) or host.get('workload_key') != host_policy['workload_key']
+                or host.get('limit_mib') != cap or host.get('basis_peak_mib') != host_policy['basis_peak_mib']
+                or type(host.get('estimate_mib')) is not int or type(host.get('observed_peak_mib')) is not int
+                or not 0 <= host['observed_peak_mib'] <= cap):
+            raise ValueError('invalid adaptive host memory state')
+        using_initial = host['estimate_mib'] == starting and host.get('source') == host_policy['source']
+        using_cap = (host['estimate_mib'] == cap and host.get('source') == 'hard_cap_after_overrun'
+                     and starting < host['observed_peak_mib'])
+        final_attempt = (host['estimate_mib'] == cap and host.get('source') == 'hard_cap_without_retry'
+                         and number >= cfg['max_restarts'])
+        if (not (using_initial or using_cap or final_attempt)
+                or (number >= cfg['max_restarts'] and host['estimate_mib'] != cap)
+                or (receipt['reason'] == HOST_ESTIMATE_STOP and not using_cap)):
+            raise ValueError('invalid adaptive host memory state')
     started = _read(job / 'STARTED')
     if (not isinstance(started, dict) or set(started) != {'pid'}
             or type(started['pid']) is not int or started['pid'] <= 0):
@@ -1309,6 +1493,8 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
         estimate = request.get(ESTIMATE_FIELD)
         if estimate is not None:
             state['gpu_memory'] = dict(estimate, limit_mib=request['memory_mib'], observed_peak_mib=0)
+        if HOST_ESTIMATE_FIELD in request:
+            state['host_memory'] = _host_memory_state(request)
         if recovery_attempt is not None:
             identity = dict(job_id=job_id, request_id=request_id, attempt=recovery_attempt)
             path = _recovery_file(job, recovery_attempt)
@@ -1334,6 +1520,14 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
         raise
 
     memory = state.get('gpu_memory') if estimate is not None else None
+    host_memory = state.get('host_memory') if HOST_ESTIMATE_FIELD in request else None
+
+    def reserve_host_cap_for_final_attempt():
+        if (host_memory is not None and attempts >= cfg['max_restarts']
+                and host_memory['estimate_mib'] < host_memory['limit_mib']):
+            host_memory.update(estimate_mib=host_memory['limit_mib'], source='hard_cap_without_retry')
+
+    reserve_host_cap_for_final_attempt()
 
     def update(status, reason=None, **details):
         state.pop('detail', None)
@@ -1372,6 +1566,8 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
             name = 'attempt-%04d' % (attempts + 1)
             wait_reasons = []
             allocation = dict(request, memory_mib=memory['estimate_mib']) if memory is not None else request
+            if host_memory is not None:
+                allocation = dict(allocation, host_admission_mib=host_memory['estimate_mib'], host_request_id=request_id)
             try:
                 reservation = acquire(root, allocation, name, disk_demand,
                                       note_wait=wait_reasons.append, note_sample=remember_admission)
@@ -1455,7 +1651,7 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                             update('running')
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
                         reason = 'disk_update_unavailable: ' + str(error)
-                if reason in (None, ESTIMATE_STOP) and now >= next_sample:
+                if (reason is None or reason in ESTIMATE_STOPS) and now >= next_sample:
                     sampled_reason = None
                     try:
                         sampled_reason = _pressure(root, allocation, reservation)
@@ -1474,6 +1670,8 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                         inspection_pending_since = None
                     if reservation.host_sample is not None:
                         state['last_host_sample'] = reservation.host_sample
+                    if host_memory is not None:
+                        host_memory['observed_peak_mib'] = max(host_memory['observed_peak_mib'], reservation.host_peak_mib)
                     if reason is None:
                         reason = sampled_reason
                     elif sampled_reason in ('GPU_memory_budget_exceeded', 'host_memory_budget_exceeded'):
@@ -1506,6 +1704,11 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                 # The reaped leader's PGID may be reused. Never signal it after wait().
                 update('needs_verification', 'unmanaged_descendants_hold_leases')
                 return
+            if host_memory is not None and attempts == 1 and code == 0 and reason is None and not cancelled():
+                identity = dict(job_id=job_id, request_id=request_id, attempt=name)
+                verified_peak = _record_host_measurement(attempt, identity, reservation, receipt)
+                if verified_peak is not None:
+                    host_memory['verified_peak_mib'] = verified_peak
             reservation = None
             child = None
             if cancelled() or reason == 'cancelled':
@@ -1524,7 +1727,8 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                 update('completed')
                 return
             manifest = checkpoint.validate_checkpoint(cp_dir, job_id, request_id) if cfg['enabled'] else None
-            retry_exit = code == 75 and manifest is not None and manifest['attempt'] == name
+            retry_exit = (code == 75 and manifest is not None and manifest['attempt'] == name
+                          and (reason not in ESTIMATE_STOPS or term_at is None))
             if cfg['enabled'] and (code < 0 or (code == 75 and (not retry_exit or stop_at is None
                                                                or _read(stop_file) != {'reason': reason}))):
                 update('needs_verification', 'checkpoint_stop_unverified', returncode=code)
@@ -1532,15 +1736,19 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
             retry_margin = cfg['grace_seconds'] + 5
             retry = (cfg['enabled'] and manifest and retry_exit and attempts <= cfg['max_restarts']
                      and (limit is None or runtime + retry_margin < limit))
-            if reason == ESTIMATE_STOP:
+            if reason in ESTIMATE_STOPS:
                 if not retry:
-                    update('failed', ESTIMATE_STOP, returncode=code)
+                    update('failed', reason, returncode=code)
                     return
-                memory.update(estimate_mib=_estimated_gpu_mib(request, memory['observed_peak_mib']),
-                              basis_peak_mib=memory['observed_peak_mib'], source='attempt_observation')
+                if memory is not None and memory['observed_peak_mib'] > memory['estimate_mib']:
+                    memory.update(estimate_mib=_estimated_gpu_mib(request, memory['observed_peak_mib']),
+                                  basis_peak_mib=memory['observed_peak_mib'], source='attempt_observation')
+                if host_memory is not None and host_memory['observed_peak_mib'] > host_memory['estimate_mib']:
+                    host_memory.update(estimate_mib=host_memory['limit_mib'], source='hard_cap_after_overrun')
             if not retry:
                 update('failed', 'target_exit_%s' % code, returncode=code)
                 return
+            reserve_host_cap_for_final_attempt()
             waiting = 'waiting_resume'
             update(waiting, reason)
             time.sleep(poll_interval)
@@ -1590,6 +1798,7 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
         if directory.exists():
             raise FileExistsError('job ID already exists. Inspect it with gpu_status.')
         _set_submission_estimate(base, job)
+        _set_host_estimate(base, job)
         if prepare_release is not None:
             release_dir = prepare_release()
         release = _path(release_dir or Path(__file__).resolve().parent, directory=True)
@@ -1612,6 +1821,8 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
             initial['launch_release_id'] = release.name
         if ESTIMATE_FIELD in job:
             initial['gpu_memory'] = dict(job[ESTIMATE_FIELD], limit_mib=job['memory_mib'], observed_peak_mib=0)
+        if HOST_ESTIMATE_FIELD in job:
+            initial['host_memory'] = _host_memory_state(job)
         _write(directory / 'status.json', initial, exclusive=True)
         try:
             with (directory / 'worker.log').open('xb') as log:
@@ -1624,8 +1835,9 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
             raise
         _write(directory / 'launch-receipt.json', dict(started=True, worker_pid=child.pid), exclusive=True)
         result = dict(job_id=job['job_id'], status='queued', worker_pid=child.pid)
-        if ESTIMATE_FIELD in job:
-            result['gpu_memory'] = initial['gpu_memory']
+        for field in ('gpu_memory', 'host_memory'):
+            if field in initial:
+                result[field] = initial[field]
         return result
     if action == 'recover':
         return _recover(root, base, request, release_dir, prepare_release)
