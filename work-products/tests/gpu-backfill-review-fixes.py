@@ -65,8 +65,10 @@ class ReviewFixes(unittest.TestCase):
         output.mkdir(exist_ok=True)
         result = dict(disk=dict(paths=[str(output)], growth_mib=8, checkpoint_mib=2, safety_mib=1),
                       job_id='job', command=[sys.executable, '-c', 'pass'], cwd=str(self.root),
-                      memory_mib=2000, max_runtime_seconds=None)
+                      memory_mib=2000, host_memory_mib=128, max_runtime_seconds=None, resume={'enabled': False})
         result.update(changes)
+        if result['resume'].get('enabled') is True:
+            result['resume'] = {'stop_protocol': 'checkpoint_exit_75', **result['resume']}
         return result
 
     def submit(self):

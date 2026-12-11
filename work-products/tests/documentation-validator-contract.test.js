@@ -179,7 +179,7 @@ test('documentation validators require every language environment boundary', () 
   const readmeSections = [
     ['# 🇨🇳 简体中文', '# 🇹🇼 繁體中文'],
     ['# 🇹🇼 繁體中文', '# 🇺🇸 English'],
-    ['# 🇺🇸 English', '## Star History']
+    ['# 🇺🇸 English', '## Repository checks']
   ];
   readmeSections.forEach(([start, end], index) => {
     for (const token of readmeTokens[index]) {
@@ -198,7 +198,7 @@ test('README validator rejects an environment boundary moved outside its languag
   const misplaced = transformSection(
     readme,
     '# 🇺🇸 English',
-    '## Star History',
+    '## Repository checks',
     (section) => section.replace('explicit authorization', 'bounded approval')
   ) + '\nExplicit authorization applies.\n';
 

@@ -1,58 +1,36 @@
 # UXUCode
 
-> 为 Claude Code、Codex 和 OpenClaw 提供清晰、可验证的软件工程工作流。
->
-> A clear, verifiable software-engineering workflow for Claude Code, Codex, and OpenClaw.
+可验证的软件工程工作流，适用于 Claude Code、Codex 和 OpenClaw。Claude Code 与 Codex 也可通过 GPUBackfill 调度经授权的 Linux NVIDIA 作业。
 
-### 🌐 选择语言 | 選擇語言 | Choose Language
+Verifiable software engineering workflows for Claude Code, Codex and OpenClaw, with GPUBackfill job scheduling in Claude Code and Codex.
 
-- [🇨🇳 简体中文](#-简体中文)
-- [🇹🇼 繁體中文](#-繁體中文)
-- [🇺🇸 English](#-english)
-
----
+- [简体中文](#-简体中文)
+- [繁體中文](#-繁體中文)
+- [English](#-english)
 
 # 🇨🇳 简体中文
 
 ## 产品用途
 
-UXUCode 把需求澄清、计划、实现、调试、测试、评审、简化和发布门禁串成一套可验证的工作流，帮助你在 Claude Code 或 Codex 中持续完成软件工程任务。
+范围待明确时可用 `spec`，需求已经清楚时，也可以直接进入 `plan`。实施用 `build`，按需使用 `debug`、`test`、`review` 和 `ship`。正式过程文件和测试归入 `work-products/`，产品文件使用项目原有位置。
 
-5.3.0 缩短了 Claude Code 和 Codex 的共用 Hook 提示。在 `standard` 模式下，两套宿主的评审路由文本用 `o200k_base` 计数均由 253 降至 212 token。调试遇到重复失败且没有新证据时，会转而验证另一个假设。向 `@stats` 或 `/uxu-code:stats` 提供配对任务记录，可查看包含失败尝试的单位成功任务成本，以及哪些任务的验收结果出现退化。[复测 Hook 输入](work-products/tests/measure-hook-input.py)
+规格、计划、任务清单和持久测试是可进入版本控制的正式项目事实，调试记录和其他未声明过程文件默认只保留在本地。仓库静态校验通过不代表已安装的插件缓存已经重新加载。
 
-Codex 和 Claude Code 插件同时内置 `GPUBackfill` MCP：自动探测指定 Linux 机器上的 NVIDIA GPU，由 AI 询问你选择哪些卡或全选，再利用空闲容量调度任务。客户端需要已有 Node.js 20+；远程使用已配置的 SSH。更新后重载宿主即可发现工具，遵循启用和信任设置，不会自动开始训练。OpenClaw 不接入此 MCP。
+先使用项目环境。有 Python 合同就遵守合同，否则使用仓库 `.venv/` 的解释器。只读请求不会创建环境或安装依赖，仓库外环境变更需要明确授权。该行为合同不是系统级沙箱。
 
-控制连接返回 `request_state: unknown` 时，重新连接后先用原 `job_id` 查询 `gpu_status`。若任务需要核验，先核对原请求、写入目录与完整断点。
-
-当任务需要先明确范围时，可以从 `spec` 开始；需求已经清楚时，也可以直接进入 `plan`。推荐流程：
-
-```text
-[需要时先运行 spec] → plan → build → review → simplify → ship
-```
-
-UXUCode 会把生成的规格、计划和过程记录集中保存在 `work-products/`，避免打乱项目原有目录。产品源码和最终交付文件仍遵循项目现有结构。
-
-`work-products/` 中的正式规格、实施计划、任务清单和测试是可进入版本控制的正式项目事实；调试记录、评审报告、发布门禁报告和其他未声明过程文件默认只保留在本地。任何操作创建的新测试都放入 `work-products/tests/`，测试引用仓库文件时使用从最终位置出发的相对路径，不写入机器绑定的绝对路径。仓库静态校验通过不代表已安装的插件缓存已经重新加载这些变更。
-
-执行开发、测试或依赖命令时，UXUCode 先遵循项目合同并优先使用项目环境；Python 没有其他明确工具链时，默认使用仓库根目录 `.venv/` 及其中的精确解释器。只读请求不会创建环境或安装依赖，任何仓库外环境变更都必须先说明目标与影响并取得明确授权。该策略是可验证的行为合同，不是系统级沙箱或命令拦截器。
-
-如果历史 UXUCode 过程文件错放在目录外，先用 `/uxu-code:clean` 或 `@clean` 零写入预览；确认后仅以精确的 `apply` 参数执行整理。`clean` 不是删除命令；跨语言 `test`／`spec` 命名只用于发现候选，不证明归属，只有固定历史映射或 `work-products/clean-migration.json` 的精确条目才授权移动。清单以 `tracking` 区分跟踪状态，以 `rewritePolicy` 的 `preserve-content`／`mutable-patch` 保护不可变内容和显式可变补丁；校验和耦合、依赖与版本控制目录保持 fail-closed。`report v2` 通过 `preservedProductFiles` 明示保留的产品文件；重复目标、目标祖先链接／逃逸或缺少路径结构证据的裸字符串会返回 `BLOCKED`。
-
-在代码仓库中，建议配合 [colbymchenry/codegraph](https://github.com/colbymchenry/codegraph) 使用，以便更快定位相关代码和调用路径。
+`/uxu-code:clean` 和 `@clean` 默认零写入预览，明确传入 `apply` 才整理获准的过程文件。它不是删除命令。跨语言命名只用于发现候选，不证明归属，扫描排除依赖目录。重复目标、目标祖先链接和路径不明的裸字符串会返回 `BLOCKED`。`work-products/clean-migration.json` 使用 `preserve-content` 或 `mutable-patch`，`report v2` 的 `preservedProductFiles` 记录保留的产品文件。
 
 ## 选择宿主
 
-| 你使用的宿主 | 安装方式 | 命令示例 |
+| 宿主 | 支持范围 | 来源 |
 |---|---|---|
-| Claude Code | 安装 `Claude/` 插件 | `/uxu-code:plan` |
-| Codex CLI | 安装 `Codex/` 插件 | `@plan` |
-| OpenClaw | 将策略安装到指定 workspace | 使用 OpenClaw 的正常对话入口 |
-
-如果你也使用 OpenClaw，可以把 UXUCode 的执行与输出策略应用到指定 workspace。它与 Claude Code、Codex 插件分别安装，详细步骤见 [OpenClaw 指南](OpenClaw/README.md)。
+| Claude Code | 插件命令、Hook、GPUBackfill MCP | [Claude](Claude/) |
+| Codex CLI | 插件命令、Hook、GPUBackfill MCP | [Codex](Codex/) |
+| OpenClaw | 工作区策略与模板 | [OpenClaw](OpenClaw/README.md) |
 
 ## 快速安装
 
-先在系统终端克隆仓库并进入目录：
+在系统终端克隆仓库。GPUBackfill 客户端需要 Node.js 20+。
 
 ```bash
 git clone https://github.com/uxudjs/UXUCode.git
@@ -61,13 +39,7 @@ cd UXUCode
 
 ### Claude Code
 
-在系统终端、UXUCode 仓库根目录运行：
-
-```bash
-claude
-```
-
-进入 Claude Code 会话后运行：
+在系统终端运行 `claude`。进入 Claude Code 会话后执行：
 
 ```text
 /plugin marketplace add ./Claude
@@ -77,64 +49,87 @@ claude
 
 ### Codex CLI
 
-在系统终端、UXUCode 仓库根目录运行：
+在系统终端运行以下命令，然后启动新会话。
 
-```text
+```powershell
 codex plugin marketplace add ./Codex
 codex plugin add uxu-code@uxu-code-codex
 ```
 
-安装后重启 Codex。
-
 ### OpenClaw
 
-在系统终端、UXUCode 仓库根目录中，把引号内的占位文字替换为目标 workspace 的绝对路径，先预览再安装：
+在系统终端、UXUCode 仓库根目录中，把占位文字替换为目标工作区的绝对路径，先预览再安装。
 
-```text
+```powershell
 node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --mode standard --dry-run
 node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --mode standard
 ```
-
-安装后启动新的 OpenClaw 会话，让 workspace 文件重新加载。
 
 ## 第一次使用与验证
 
 ### Claude Code
 
-在 Claude Code 会话内运行：
-
-```text
-/uxu-code:help
-```
-
-看到命令目录和当前语言指南路径，即表示插件入口可用。之后可用 `/uxu-code:<command>` 执行任务。
+在会话里运行 `/uxu-code:help`，确认命令目录已载入。
 
 ### Codex CLI
 
-在 Codex 中运行：
-
-```text
-@help
-```
-
-看到命令目录和当前语言指南路径，即表示插件入口可用。之后可用 `@<command>` 执行任务。
+在会话里运行 `@help`。用 `codex plugin list --marketplace uxu-code-codex --json` 核对启用状态和版本。
 
 ### OpenClaw
 
-启动新的 OpenClaw 会话，并确认目标 workspace 已加载安装后的 `AGENTS.md`、`SOUL.md` 和 `IDENTITY.md`。如需诊断，请查看 [OpenClaw 指南](OpenClaw/README.md)。
+启动新的 OpenClaw 会话，确认工作区加载了 `AGENTS.md`、`SOUL.md` 和 `IDENTITY.md`。
+
+## GPUBackfill
+
+1. 确认 Linux NVIDIA 主机、协调根目录、已有绝对 Python 路径和获准的工作命令。远端目标在 `target` 中填已配置的 SSH `host`。用 `gpu_probe` 查询设备，由用户选择 GPU UUID，再将选择、`inventory_id` 和 `selection_confirmed: true` 交给 `gpu_create_queue`。
+2. 共用作业在所选卡的显存、主机内存、磁盘和租约均允许时准入。应用应能处理 STOP、完整落盘、以 `exit 75` 退出，并从原断点恢复。经验证后传 `resume.stop_protocol: checkpoint_exit_75`。只有手动断点的命令可明确用 `resume.enabled: false` 等待空闲独占卡。提交须声明显存上限、主机内存上限、时限、重试次数与独占写入目录的磁盘预算。
+
+**空白合成项目。** 在 Linux 主机准备已有 Python 的项目和独立输出目录。替换示例路径和预算，保留实际获准的参数。样例以整轮为提交单位，保留可核对重复计算成本的 `work.jsonl`，并以独占创建保护最终 `result.json`。代码通过 `GPU_BACKFILL_HELPER_DIR` 加载断点 helper，并在 STOP 时以 75 退出。可在经授权的隔离试跑中请求取消，核对其 STOP、断点和退出回执，再提交新的正式作业。样例使用合成计算，其资源数值仅供练习。
+
+```bash
+mkdir -p /srv/gpu-demo/output
+cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
+```
+
+下面是 `gpu_submit` 的参数。先按上面的步骤创建 `demo` 队列。
+
+```json
+{
+  "target": {"root": "/srv/gpu-demo", "python": "/srv/gpu-demo/.venv/bin/python"},
+  "queue_id": "demo",
+  "job": {
+    "job_id": "rounds-001",
+    "command": ["/srv/gpu-demo/.venv/bin/python", "/srv/gpu-demo/rounds.py", "/srv/gpu-demo/output", "4", "2"],
+    "cwd": "/srv/gpu-demo",
+    "memory_mib": 4096,
+    "host_memory_mib": 128,
+    "max_runtime_seconds": 180,
+    "resume": {"stop_protocol": "checkpoint_exit_75", "grace_seconds": 15, "max_restarts": 1},
+    "disk": {"paths": ["/srv/gpu-demo/output"], "growth_mib": 8, "checkpoint_mib": 2, "safety_mib": 4}
+  }
+}
+```
+
+显存未知时可按已核准的 `memory_mib` 提交，也可独立授权相同模型、批量、精度和最大输入形状的限时试跑，覆盖首次优化器更新及峰值阶段。用 `gpu_status` 核对成功完成的 NVIDIA 进程组峰值，将同一负载和硬件的峰值写入 `memory_estimate.observed_peak_mib`，并设置 `workload_key`。相符的成功记录也可复用，估算和硬上限分别核算。
+
+| 状态 | 如何查看 |
+|---|---|
+| `waiting`、`waiting_resume` | 查看资源等待原因和当前尝试。控制端退出或短暂断线后，Linux worker 继续排队和执行。 |
+| `running`、`stopping` | 核对尝试、预算和 `worker_release_id`。服务端活跃发行由 `gpu_prepare` 的回执确认。 |
+| `completed`、`failed`、`cancelled` | 读取结算回执。实际超出显存硬上限和取消都会终止自动续跑。 |
+| `needs_verification` | 核对停止原因、原请求和租约。经证据确认的未启动提交可用 `gpu_recover` 的 `attempt: 0`，已有尝试则须核对 STOP、退出码和完整断点。恢复须有明确授权。 |
+
+准入按活跃额度保留 RAM。运行中的新作业按其进程组 PSS 核对主机上限，普通波动只影响新准入。可用 RAM 为零，或连续 15 秒低于 256 MiB，触发整机紧迫停止。共享作业仅在有同一次有效断点、受控 STOP 与 `exit 75`、剩余时限及重试额度时自动续跑。遇到 `request_state: unknown` 先用原 `job_id` 查询 `gpu_status`。
 
 ## 更新
 
-先在系统终端更新本地仓库：
-
 ```bash
-cd UXUCode
 git pull --ff-only
 ```
 
 ### Claude Code
 
-进入 Claude Code 会话后运行：
+进入 Claude Code 会话后执行：
 
 ```text
 /plugin marketplace update uxu-code-claude
@@ -144,17 +139,20 @@ git pull --ff-only
 
 ### Codex CLI
 
-本地仓库更新后，在系统终端运行 `codex plugin add uxu-code@uxu-code-codex`，再启动新会话。用 `codex plugin list --marketplace uxu-code-codex --json` 核对已安装版本。
+在系统终端更新并核对版本，再启动新会话。
 
-若 Hook 显示为已修改，在 Codex 的「设置 → Hooks」中核对本插件的 SessionStart、UserPromptSubmit 和 SubagentStart，选择信任后启动新会话。[Codex Hook 信任说明](https://learn.chatgpt.com/docs/hooks)
+```powershell
+codex plugin add uxu-code@uxu-code-codex
+codex plugin list --marketplace uxu-code-codex --json
+```
 
 ### OpenClaw
 
-在系统终端针对每个目标 workspace 重新运行安装器：先使用 `OpenClaw/scripts/install-profile.js` 和 `--dry-run` 预览，再使用该 workspace 已选模式执行安装，然后启动新会话。移除与回滚步骤见 [OpenClaw 指南](OpenClaw/README.md)。
+重新运行 `OpenClaw/scripts/install-profile.js`，先用 `--dry-run` 检查，再依目标工作区选择的模式安装。
 
 ## 完整指南
 
-[查看完整简体中文使用指南](docs/USAGE.zh-CN.md)，了解命令、模式、生成文件位置、故障排查和维护者校验。
+[查看完整简体中文使用指南](docs/USAGE.zh-CN.md) · [储存库验证](#repository-checks)
 
 ## 致谢
 
@@ -164,49 +162,29 @@ git pull --ff-only
 - [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills)
 - [microsoft/TokenEconomizer](https://github.com/microsoft/TokenEconomizer)
 
----
-
 # 🇹🇼 繁體中文
 
 ## 產品用途
 
-UXUCode 把需求釐清、計畫、實作、除錯、測試、評審、簡化和發佈門禁串成一套可驗證的工作流程，協助你在 Claude Code 或 Codex 中持續完成軟體工程任務。
+範圍尚待確認時可用 `spec`，需求已經清楚時，也可以直接進入 `plan`。執行時使用 `build`，並按需使用 `debug`、`test`、`review` 和 `ship`。正式過程文件與測試放在 `work-products/`，產品檔案沿用專案原有位置。
 
-5.3.0 縮短了 Claude Code 和 Codex 的共用 Hook 提示。在 `standard` 模式下，兩套宿主的評審路由文字以 `o200k_base` 計數均由 253 降至 212 token。偵錯遇到重複失敗且沒有新證據時，會改為驗證另一個假設。向 `@stats` 或 `/uxu-code:stats` 提供配對任務紀錄，可查看包含失敗嘗試的單位成功任務成本，以及哪些任務的驗收結果出現退化。[重測 Hook 輸入](work-products/tests/measure-hook-input.py)
+規格、計畫、任務清單與持久測試是可納入版本控制的正式專案事實，除錯紀錄與其他未聲明的過程檔案預設只保留在本機。儲存庫靜態驗證通過不代表已安裝的外掛快取已重新載入。
 
-Codex 和 Claude Code 外掛同時內建 `GPUBackfill` MCP：自動探測指定 Linux 機器上的 NVIDIA GPU，由 AI 詢問你選擇哪些卡或全選，再利用閒置容量排程任務。用戶端需要既有 Node.js 20+；遠端使用已設定的 SSH。更新後重新載入宿主即可發現工具，遵循啟用和信任設定，不會自動開始訓練。OpenClaw 不接入此 MCP。
+先用專案環境。有 Python 契約就按契約執行，否則使用儲存庫 `.venv/` 內的解譯器。唯讀請求不會建立環境或安裝依賴，儲存庫外環境變更須經明確授權。這項行為契約不是系統級沙箱。
 
-控制連線回傳 `request_state: unknown` 時，重新連線後先用原 `job_id` 查詢 `gpu_status`。若作業需要核驗，先核對原請求、寫入目錄與完整斷點。
-
-當任務需要先明確範圍時，可以從 `spec` 開始；需求已經清楚時，也可以直接進入 `plan`。推薦流程：
-
-```text
-[需要時先執行 spec] → plan → build → review → simplify → ship
-```
-
-UXUCode 會把產生的規格、計畫和過程記錄集中保存在 `work-products/`，避免打亂專案原有目錄。產品原始碼和最終交付檔案仍遵循專案現有結構。
-
-`work-products/` 中的正式規格、實施計畫、任務清單和測試是可納入版本控制的正式專案事實；除錯記錄、評審報告、發佈門禁報告和其他未聲明的過程檔案預設只保留在本機。任何操作建立的新測試都放入 `work-products/tests/`，測試引用儲存庫檔案時使用從最終位置出發的相對路徑，不寫入綁定特定機器的絕對路徑。儲存庫靜態驗證通過不代表已安裝的外掛快取已重新載入這些變更。
-
-執行開發、測試或依賴命令時，UXUCode 先遵循專案合約並優先使用專案環境；Python 沒有其他明確工具鏈時，預設使用儲存庫根目錄 `.venv/` 及其中的精確直譯器。唯讀請求不會建立環境或安裝依賴，任何儲存庫外環境變更都必須先說明目標與影響並取得明確授權。該策略是可驗證的行為合約，不是系統級沙箱或命令攔截器。
-
-如果歷史 UXUCode 過程檔案錯放在目錄外，先用 `/uxu-code:clean` 或 `@clean` 零寫入預覽；確認後僅以精確的 `apply` 參數執行整理。`clean` 不是刪除命令；跨語言 `test`／`spec` 命名只用於發現候選，不證明歸屬，只有固定歷史對應或 `work-products/clean-migration.json` 的精確項目才授權移動。清單以 `tracking` 區分追蹤狀態，以 `rewritePolicy` 的 `preserve-content`／`mutable-patch` 保護不可變內容和明確可變補丁；校驗和耦合、依賴與版本控制目錄保持 fail-closed。`report v2` 透過 `preservedProductFiles` 明示保留的產品檔案；重複目標、目標祖先連結／逃逸或缺少路徑結構證據的裸字串會回傳 `BLOCKED`。
-
-在程式碼儲存庫中，建議搭配 [colbymchenry/codegraph](https://github.com/colbymchenry/codegraph) 使用，以便更快定位相關程式碼和呼叫路徑。
+`/uxu-code:clean` 和 `@clean` 預設零寫入預覽，明確傳入 `apply` 才整理獲准的過程檔案。它不是刪除命令。跨語言命名只用於發現候選，不證明歸屬，掃描排除依賴目錄。重複目標、目標祖先連結與路徑不明的裸字串會回傳 `BLOCKED`。`work-products/clean-migration.json` 使用 `preserve-content` 或 `mutable-patch`，`report v2` 的 `preservedProductFiles` 記錄保留的產品檔案。
 
 ## 選擇宿主
 
-| 你使用的宿主 | 安裝方式 | 命令範例 |
+| 宿主 | 支援範圍 | 來源 |
 |---|---|---|
-| Claude Code | 安裝 `Claude/` 外掛 | `/uxu-code:plan` |
-| Codex CLI | 安裝 `Codex/` 外掛 | `@plan` |
-| OpenClaw | 將策略安裝到指定 workspace | 使用 OpenClaw 的一般對話入口 |
-
-如果你也使用 OpenClaw，可以把 UXUCode 的執行與輸出策略套用到指定 workspace。它與 Claude Code、Codex 外掛分別安裝，詳細步驟請見 [OpenClaw 指南](OpenClaw/README.md)。
+| Claude Code | 外掛命令、Hook、GPUBackfill MCP | [Claude](Claude/) |
+| Codex CLI | 外掛命令、Hook、GPUBackfill MCP | [Codex](Codex/) |
+| OpenClaw | 工作區策略與範本 | [OpenClaw](OpenClaw/README.md) |
 
 ## 快速安裝
 
-先在系統終端複製儲存庫並進入目錄：
+在系統終端複製儲存庫。GPUBackfill 用戶端需要 Node.js 20+。
 
 ```bash
 git clone https://github.com/uxudjs/UXUCode.git
@@ -215,13 +193,7 @@ cd UXUCode
 
 ### Claude Code
 
-在系統終端、UXUCode 儲存庫根目錄執行：
-
-```bash
-claude
-```
-
-進入 Claude Code 工作階段後執行：
+在系統終端執行 `claude`。進入 Claude Code 工作階段後執行：
 
 ```text
 /plugin marketplace add ./Claude
@@ -231,58 +203,81 @@ claude
 
 ### Codex CLI
 
-在系統終端、UXUCode 儲存庫根目錄執行：
+在系統終端執行以下命令，接著啟動新工作階段。
 
-```text
+```powershell
 codex plugin marketplace add ./Codex
 codex plugin add uxu-code@uxu-code-codex
 ```
 
-安裝後重新啟動 Codex。
-
 ### OpenClaw
 
-在系統終端、UXUCode 儲存庫根目錄中，把引號內的預留文字替換為目標 workspace 的絕對路徑，先預覽再安裝：
+把預留文字換成目標工作區的絕對路徑，先預覽再安裝。
 
-```text
+```powershell
 node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工作區絕對路徑>" --mode standard --dry-run
 node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工作區絕對路徑>" --mode standard
 ```
-
-安裝後啟動新的 OpenClaw 工作階段，讓 workspace 檔案重新載入。
 
 ## 第一次使用與驗證
 
 ### Claude Code
 
-在 Claude Code 工作階段內執行：
-
-```text
-/uxu-code:help
-```
-
-看到命令目錄和目前語言指南路徑，即表示外掛入口可用。之後可用 `/uxu-code:<command>` 執行任務。
+在工作階段執行 `/uxu-code:help`，確認已載入命令目錄。
 
 ### Codex CLI
 
-在 Codex 中執行：
-
-```text
-@help
-```
-
-看到命令目錄和目前語言指南路徑，即表示外掛入口可用。之後可用 `@<command>` 執行任務。
+在工作階段執行 `@help`。用 `codex plugin list --marketplace uxu-code-codex --json` 核對啟用狀態與版本。
 
 ### OpenClaw
 
-啟動新的 OpenClaw 工作階段，並確認目標 workspace 已載入安裝後的 `AGENTS.md`、`SOUL.md` 和 `IDENTITY.md`。如需診斷，請查看 [OpenClaw 指南](OpenClaw/README.md)。
+啟動新的 OpenClaw 工作階段，確認工作區已載入 `AGENTS.md`、`SOUL.md` 和 `IDENTITY.md`。
+
+## GPUBackfill
+
+1. 確認 Linux NVIDIA 主機、協調根目錄、既有 Python 的絕對路徑及核准的工作命令。遠端目標在 `target` 填入已設定的 SSH `host`。以 `gpu_probe` 查詢裝置，讓使用者選 GPU UUID，再把所選裝置、`inventory_id` 和 `selection_confirmed: true` 交給 `gpu_create_queue`。
+2. 共用作業在所選卡的顯存、主機記憶體、磁碟與租約均許可時准入。應用程式需要處理 STOP、完整落盤、以 `exit 75` 結束，並從原斷點恢復。驗證後傳入 `resume.stop_protocol: checkpoint_exit_75`。只具手動斷點的命令可明示 `resume.enabled: false` 等待空閒卡獨占。提交須聲明顯存上限、主機記憶體上限、執行時限、重試次數，以及獨占寫入目錄的磁碟預算。
+
+**空白合成專案。** 在 Linux 主機準備已具 Python 的專案與獨立輸出目錄。替換範例路徑和預算，使用實際核准的值。範例以整輪為提交單位，把可核對重算成本的紀錄寫入 `work.jsonl`，並以獨占建立保護最終的 `result.json`。程式由 `GPU_BACKFILL_HELPER_DIR` 載入斷點 helper，收到 STOP 時以 75 結束。可在經授權的隔離試跑中請求取消，核對 STOP、斷點與退出回執後，再提交新的正式作業。範例使用合成計算，資源數值供練習。
+
+```bash
+mkdir -p /srv/gpu-demo/output
+cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
+```
+
+以下是 `gpu_submit` 的參數。先依上列步驟建立 `demo` 佇列。
+
+```json
+{
+  "target": {"root": "/srv/gpu-demo", "python": "/srv/gpu-demo/.venv/bin/python"},
+  "queue_id": "demo",
+  "job": {
+    "job_id": "rounds-001",
+    "command": ["/srv/gpu-demo/.venv/bin/python", "/srv/gpu-demo/rounds.py", "/srv/gpu-demo/output", "4", "2"],
+    "cwd": "/srv/gpu-demo",
+    "memory_mib": 4096,
+    "host_memory_mib": 128,
+    "max_runtime_seconds": 180,
+    "resume": {"stop_protocol": "checkpoint_exit_75", "grace_seconds": 15, "max_restarts": 1},
+    "disk": {"paths": ["/srv/gpu-demo/output"], "growth_mib": 8, "checkpoint_mib": 2, "safety_mib": 4}
+  }
+}
+```
+
+顯存未知時可按核准的 `memory_mib` 提交，也可單獨授權相同模型、批次、精度與最大輸入形狀的限時試跑，涵蓋首次 optimizer step 和顯存高峰。以 `gpu_status` 核對成功完成的 NVIDIA 程序群組峰值，將同一負載和硬體的峰值填入 `memory_estimate.observed_peak_mib` 並指定 `workload_key`。也能沿用相符的成功紀錄，估算與硬上限分開核算。
+
+| 狀態 | 如何查看 |
+|---|---|
+| `waiting`、`waiting_resume` | 查看資源等待原因與目前嘗試。控制端關閉或短暫斷線後，Linux worker 繼續排隊與執行。 |
+| `running`、`stopping` | 核對嘗試、預算和 `worker_release_id`。伺服器端啟用的發行由 `gpu_prepare` 回執確認。 |
+| `completed`、`failed`、`cancelled` | 讀取結算回執。實際超出顯存硬上限與取消均會終止自動續跑。 |
+| `needs_verification` | 核對停止原因、原請求與租約。有證據證明從未啟動目標的工作可用 `gpu_recover` 的 `attempt: 0`。已有嘗試須核對 STOP、退出碼與完整斷點。接回須經明確授權。 |
+
+准入按活躍額度保留 RAM。執行中的新作業以程序群組 PSS 核對主機記憶體上限，普通波動只影響新准入。可用 RAM 為零，或持續 15 秒低於 256 MiB，會觸發整機緊迫停止。共用作業只有在具備同次有效斷點、受控 STOP 與 `exit 75`、剩餘時限及重試額度時才自動續跑。遇到 `request_state: unknown`，先以原 `job_id` 查詢 `gpu_status`。
 
 ## 更新
 
-先在系統終端更新本機儲存庫：
-
 ```bash
-cd UXUCode
 git pull --ff-only
 ```
 
@@ -298,17 +293,20 @@ git pull --ff-only
 
 ### Codex CLI
 
-本機儲存庫更新後，在系統終端執行 `codex plugin add uxu-code@uxu-code-codex`，再啟動新工作階段。使用 `codex plugin list --marketplace uxu-code-codex --json` 核對已安裝版本。
+在系統終端更新並核對版本，接著啟動新工作階段。
 
-若 Hook 顯示為已修改，請在 Codex 的「設定 → Hooks」中核對此外掛的 SessionStart、UserPromptSubmit 和 SubagentStart，選擇信任後啟動新工作階段。[Codex Hook 信任說明](https://learn.chatgpt.com/docs/hooks)
+```powershell
+codex plugin add uxu-code@uxu-code-codex
+codex plugin list --marketplace uxu-code-codex --json
+```
 
 ### OpenClaw
 
-在系統終端針對每個目標 workspace 重新執行安裝器：先使用 `OpenClaw/scripts/install-profile.js` 和 `--dry-run` 預覽，再使用該 workspace 已選模式執行安裝，然後啟動新工作階段。移除與復原步驟請見 [OpenClaw 指南](OpenClaw/README.md)。
+重新執行 `OpenClaw/scripts/install-profile.js`，先用 `--dry-run` 檢查，再按目標工作區的模式安裝。
 
 ## 完整指南
 
-[查看完整繁體中文使用指南](docs/USAGE.zh-TW.md)，瞭解命令、模式、產生檔案位置、故障排除和維護者驗證。
+[查看完整繁體中文使用指南](docs/USAGE.zh-TW.md) · [儲存庫驗證](#repository-checks)
 
 ## 致謝
 
@@ -318,49 +316,29 @@ git pull --ff-only
 - [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills)
 - [microsoft/TokenEconomizer](https://github.com/microsoft/TokenEconomizer)
 
----
-
 # 🇺🇸 English
 
 ## What It Does
 
-UXUCode connects requirement clarification, planning, implementation, debugging, testing, review, simplification, and release gates into one verifiable workflow for ongoing software-engineering work in Claude Code or Codex.
+Use `spec` to clarify scope. Or when the request is already clear, you can go directly to `plan`. Use `build` for implementation and `debug`, `test`, `review` and `ship` as needed. Keep workflow files and tests in `work-products/` and product files in their project locations.
 
-Version 5.3.0 shortens the policy sent by Claude Code and Codex hooks. In `standard` mode, the review route text dropped from 253 to 212 tokens on both hosts using `o200k_base`. When a failure repeats without new evidence, the debugging workflow tests a different hypothesis. Give `@stats` or `/uxu-code:stats` paired task records to see cost per accepted task, including failed work, and which tasks regressed. [Reproduce the hook measurement](work-products/tests/measure-hook-input.py)
+Specifications, plans, task lists and durable tests are formal project facts that can be tracked in version control. Debug notes and other undeclared process files remain local by default. Passing repository static validation does not mean the installed plugin cache has reloaded.
 
-The Codex and Claude Code plugins include the `GPUBackfill` MCP: it discovers NVIDIA GPUs on a specified Linux machine, lets the AI ask you to select some or all cards, and schedules tasks into available capacity. The client requires an existing Node.js 20+ installation and configured SSH for remote use. Reload the host after updating to discover the tools, subject to enablement and trust settings; updating does not start training. This MCP is not integrated with OpenClaw.
+Use the project environment. Follow the declared Python toolchain or use the repository's `.venv/` interpreter. A read-only request does not create an environment or install dependencies. An environment change outside the repository needs explicit authorization. This behavior policy is not an operating-system sandbox.
 
-If the control connection reports `request_state: unknown`, reconnect and query `gpu_status` with the original `job_id`. If the task needs verification, check the original request, managed write directories, and complete checkpoint first.
-
-Start with `spec` when the scope still needs definition; when the request is already clear, you can go directly to `plan`. Recommended flow:
-
-```text
-[run spec first when needed] → plan → build → review → simplify → ship
-```
-
-UXUCode keeps generated specifications, plans, and process records together under `work-products/` so the project's existing layout stays organized. Product source code and final deliverables continue to follow the project's own structure.
-
-Under `work-products/`, formal specifications, implementation plans, task lists, and tests are formal project facts that can be tracked in version control; debug records, review reports, release-gate reports, and other undeclared process files remain local by default. Every operation places newly created tests under `work-products/tests/`; tests reference repository files with relative paths from their final location, never machine-specific absolute paths. Passing repository static validation does not mean the installed plugin cache has reloaded these changes.
-
-For development, testing, or dependency commands, UXUCode follows the project contract and prefers the project environment. When Python has no other declared toolchain, it defaults to the repository-root `.venv/` and its exact interpreter. A read-only request does not create an environment or install dependencies, and any environment change outside the repository requires the target and impact to be disclosed before explicit authorization. This policy is a verifiable behavioral contract, not an operating-system sandbox or command interceptor.
-
-If historical UXUCode process files are misplaced outside that directory, run `/uxu-code:clean` or `@clean` first for a zero-write preview, then use only the exact `apply` argument after review. `clean` is not a delete command. Cross-language `test`/`spec` naming only discovers candidates; it does not prove ownership, and only a fixed legacy mapping or an exact `work-products/clean-migration.json` entry authorizes a move. The manifest uses `tracking` for tracking state and the `preserve-content` or `mutable-patch` `rewritePolicy` to protect immutable content and explicitly mutable patches; checksum coupling plus dependency and version-control directories remain fail-closed. `report v2` exposes preserved product files through `preservedProductFiles`; duplicate targets, linked or escaping target ancestors, and bare strings without path-structure evidence return `BLOCKED`.
-
-For code repositories, we recommend using UXUCode with [colbymchenry/codegraph](https://github.com/colbymchenry/codegraph) to locate related code and call paths faster.
+`/uxu-code:clean` and `@clean` preview without writes. The exact `apply` argument organizes authorized workflow files. It is not a delete command. Cross-language naming only discovers candidates; it does not prove ownership. The scan excludes dependency directories. The organizer returns `BLOCKED` for duplicate targets, links in target ancestors and ambiguous bare strings. `work-products/clean-migration.json` uses `preserve-content` or `mutable-patch`, and `preservedProductFiles` in `report v2` records product files kept in place.
 
 ## Choose a Host
 
-| Your host | Installation | Command example |
+| Host | Support | Source |
 |---|---|---|
-| Claude Code | Install the `Claude/` plugin | `/uxu-code:plan` |
-| Codex CLI | Install the `Codex/` plugin | `@plan` |
-| OpenClaw | Apply the policy to a selected workspace | Use the normal OpenClaw conversation entry |
-
-If you also use OpenClaw, you can apply UXUCode's execution and output policies to a selected workspace. Install it separately from the Claude Code and Codex plugins; see the [OpenClaw guide](OpenClaw/README.md) for details.
+| Claude Code | Plugin commands, hooks and GPUBackfill MCP | [Claude](Claude/) |
+| Codex CLI | Plugin commands, hooks and GPUBackfill MCP | [Codex](Codex/) |
+| OpenClaw | Workspace policy and templates | [OpenClaw](OpenClaw/README.md) |
 
 ## Quick Installation
 
-In a system terminal, clone the repository and enter it:
+Clone the repository. The GPUBackfill client requires Node.js 20+.
 
 ```bash
 git clone https://github.com/uxudjs/UXUCode.git
@@ -369,13 +347,7 @@ cd UXUCode
 
 ### Claude Code
 
-In a system terminal, from the UXUCode repository root, run:
-
-```bash
-claude
-```
-
-After entering the Claude Code session, run:
+In a system terminal, run `claude`. After entering the Claude Code session, run:
 
 ```text
 /plugin marketplace add ./Claude
@@ -385,58 +357,81 @@ After entering the Claude Code session, run:
 
 ### Codex CLI
 
-In a system terminal, from the UXUCode repository root, run:
+Run these commands in a system terminal and start a new session.
 
-```text
+```powershell
 codex plugin marketplace add ./Codex
 codex plugin add uxu-code@uxu-code-codex
 ```
 
-Restart Codex after installation.
-
 ### OpenClaw
 
-In a system terminal, from the UXUCode repository root, replace the quoted placeholder with the absolute path to the target workspace, then preview and install:
+Replace the placeholder with your workspace's absolute path. Preview before installing.
 
-```text
+```powershell
 node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard --dry-run
 node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard
 ```
-
-Start a new OpenClaw session after installation so it reloads the workspace files.
 
 ## First Use and Verification
 
 ### Claude Code
 
-Inside the Claude Code session, run:
-
-```text
-/uxu-code:help
-```
-
-If the command catalog and current-language guide path appear, the plugin entry is available. Use `/uxu-code:<command>` for subsequent tasks.
+Run `/uxu-code:help` to check the command catalog.
 
 ### Codex CLI
 
-In Codex, run:
-
-```text
-@help
-```
-
-If the command catalog and current-language guide path appear, the plugin entry is available. Use `@<command>` for subsequent tasks.
+Run `@help`. Use `codex plugin list --marketplace uxu-code-codex --json` to check the enabled version.
 
 ### OpenClaw
 
-Start a new OpenClaw session and confirm that the target workspace loaded the installed `AGENTS.md`, `SOUL.md`, and `IDENTITY.md` files. For diagnostics, see the [OpenClaw guide](OpenClaw/README.md).
+Start a new OpenClaw session. Confirm that the workspace loaded `AGENTS.md`, `SOUL.md` and `IDENTITY.md`.
+
+## GPUBackfill
+
+1. Confirm the Linux NVIDIA host, coordination root, existing absolute Python path and authorized command. For a remote target, supply its configured SSH `host` in `target`. Call `gpu_probe`, have the user choose GPU UUIDs, then pass those UUIDs, `inventory_id` and `selection_confirmed: true` to `gpu_create_queue`.
+2. Shared jobs fit into available GPU memory, host memory, disk and leases on the approved cards. Verify that the task obeys STOP, saves complete state, exits 75 and can restore that state. Declare `resume.stop_protocol: checkpoint_exit_75` after verification. A manual-checkpoint command can explicitly wait for an idle exclusive card with `resume.enabled: false`. Declare GPU and host memory caps, time and retry budgets, and disk budget for exclusive write directories.
+
+**Blank synthetic project.** Prepare a project with an existing Python interpreter and a separate output directory on the Linux host. Substitute your authorized paths and budgets. The sample imports the checkpoint helper from `GPU_BACKFILL_HELPER_DIR`, saves whole rounds on STOP and exits 75. Its `work.jsonl` logs partial work that might be replayed, and it creates `result.json` exclusively. You can cancel a separately authorized trial and check its STOP, checkpoint and exit receipt before submitting the real job. The workload and resource values below are synthetic.
+
+```bash
+mkdir -p /srv/gpu-demo/output
+cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
+```
+
+Use these parameters with `gpu_submit` after creating the `demo` queue.
+
+```json
+{
+  "target": {"root": "/srv/gpu-demo", "python": "/srv/gpu-demo/.venv/bin/python"},
+  "queue_id": "demo",
+  "job": {
+    "job_id": "rounds-001",
+    "command": ["/srv/gpu-demo/.venv/bin/python", "/srv/gpu-demo/rounds.py", "/srv/gpu-demo/output", "4", "2"],
+    "cwd": "/srv/gpu-demo",
+    "memory_mib": 4096,
+    "host_memory_mib": 128,
+    "max_runtime_seconds": 180,
+    "resume": {"stop_protocol": "checkpoint_exit_75", "grace_seconds": 15, "max_restarts": 1},
+    "disk": {"paths": ["/srv/gpu-demo/output"], "growth_mib": 8, "checkpoint_mib": 2, "safety_mib": 4}
+  }
+}
+```
+
+For an unknown peak, submit at the authorized `memory_mib` cap or run a separately approved, bounded trial using the same model, batch size, precision and largest input shape. Include the first optimizer step and peak-memory phases. Verify the completed NVIDIA process-group peak with `gpu_status`. Supply it as `memory_estimate.observed_peak_mib` with the same `workload_key` and hardware. Matching successful jobs can also supply history. The estimate and hard cap are enforced independently.
+
+| Status | What to check |
+|---|---|
+| `waiting`, `waiting_resume` | Check the resource wait reason and current attempt. The detached Linux worker continues after client closure or a brief disconnect. |
+| `running`, `stopping` | Check the attempt, budgets and `worker_release_id`. The `gpu_prepare` receipt identifies the active release on the controller. |
+| `completed`, `failed`, `cancelled` | Read the settled receipt. A measured hard-cap breach or cancellation ends automatic retries. |
+| `needs_verification` | Check the reason, original request and leases. A provably unstarted submission can use `gpu_recover` with `attempt: 0`. A started attempt requires STOP, exit and checkpoint evidence. Recovery requires explicit authorization. |
+
+Admission reserves active jobs’ authorized RAM. Running new jobs are checked against their process-group PSS budget. Ordinary fluctuations affect admission. Zero available RAM or a sustained 15-second drop below 256 MiB triggers a critical host stop. Automatic shared retries need a controlled STOP, an exit-75 checkpoint from the same attempt, and remaining time and retry budgets. If a control call returns `request_state: unknown`, use `gpu_status` with the original `job_id`.
 
 ## Updating
 
-First update the local repository in a system terminal:
-
 ```bash
-cd UXUCode
 git pull --ff-only
 ```
 
@@ -452,17 +447,20 @@ After entering the Claude Code session, run:
 
 ### Codex CLI
 
-After updating the local repository, run `codex plugin add uxu-code@uxu-code-codex` in a terminal and start a new session. Verify the installed version with `codex plugin list --marketplace uxu-code-codex --json`.
+Run the update and check the version in a system terminal. Then start a new session.
 
-If Codex marks hooks as modified, review this plugin’s SessionStart, UserPromptSubmit and SubagentStart in Settings → Hooks. Trust the reviewed definitions and start a fresh session. [Codex hook trust](https://learn.chatgpt.com/docs/hooks)
+```powershell
+codex plugin add uxu-code@uxu-code-codex
+codex plugin list --marketplace uxu-code-codex --json
+```
 
 ### OpenClaw
 
-In a system terminal, rerun the installer for each target workspace: preview with `OpenClaw/scripts/install-profile.js` and `--dry-run`, install with that workspace's selected mode, then start a new session. See the [OpenClaw guide](OpenClaw/README.md) for removal and rollback.
+Rerun `OpenClaw/scripts/install-profile.js` for the target workspace. Use `--dry-run` first, then install with the workspace's selected mode.
 
 ## Complete Guide
 
-[Read the complete English usage guide](docs/USAGE.en.md) for commands, modes, generated-file locations, troubleshooting, and maintainer validation.
+[Read the complete English usage guide](docs/USAGE.en.md) · [Repository checks](#repository-checks)
 
 ## Acknowledgements
 
@@ -472,8 +470,13 @@ In a system terminal, rerun the installer for each target workspace: preview wit
 - [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills)
 - [microsoft/TokenEconomizer](https://github.com/microsoft/TokenEconomizer)
 
----
+## Repository checks
 
-## Star History
+Run from the repository root / 在儲存庫根目錄執行：
 
-[![Star History Chart](https://api.star-history.com/svg?repos=uxudjs/UXUCode&type=Date)](https://star-history.com/#uxudjs/UXUCode&Date)
+```text
+node scripts/validate-all.js
+git diff --check
+```
+
+The static gate covers both plugins, documentation and the OpenClaw profile. GPUBackfill behavior tests use Linux file locks and synthetic NVIDIA telemetry. The native Codex fixture uses a separate plugin cache. See [GPUBackfill deployment tests](work-products/tests/gpu-backfill-deploy.test.js) and [third-party notices](THIRD_PARTY_NOTICES.md).

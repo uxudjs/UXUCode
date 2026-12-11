@@ -108,13 +108,22 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 
 先讓 AI 呼叫 `gpu_probe` 唯讀列出全部 GPU 的序號、UUID、型號、總/閒置顯存、使用率和程序，再詢問你選擇若干卡或全選。AI 不能預設選擇；全選固定為你看到的 UUID 集合。確認後才用 `gpu_create_queue` 提交所選 `gpu_uuids`、`inventory_id` 和 `selection_confirmed: true`；硬體清單變化需重新選擇，忙卡可選但資源不足時等待。相同 GPU 的佇列使用同一伺服器協調根目錄。
 
-建立佇列、提交任務、授權恢復或明確 `gpu_prepare` 會在該專案根目錄內準備 `.gpubackfill/`，上傳並驗證固定腳本，以獨立版本目錄和原子切換更新。`gpu_probe`、`gpu_status` 零寫入；取消和暫停操作不安裝腳本。外掛更新只交付 MCP，宿主重新載入且允許啟用後才可發現工具，不啟動任務。已執行 worker 固定使用原版本，原 FedLoRA 任務不自動遷移或接管。
+建立佇列、提交任務、授權恢復或明確 `gpu_prepare` 會在該專案根目錄內準備 `.gpubackfill/`，上傳並驗證固定腳本，以獨立版本目錄和原子切換更新。`gpu_probe`、`gpu_status` 零寫入；取消和暫停操作不安裝腳本。外掛更新只交付 MCP，宿主重新載入且允許啟用後才可發現工具，不啟動任務。已執行 worker 固定使用原版本，其他調度器繼續管理其原有任務。
 
-用 `gpu_submit` 提交 `queue_id` 與任務：`job_id`、命令參數陣列 `command`、`cwd`、全部程序的峰值 `memory_mib` 和 `max_runtime_seconds`（正數或明確 `null`）。預設額外保留 1024 MiB，允許外部任務共卡；可在建立佇列時設定 `allow_external: false`。沒有完整斷點協定的任務只在空卡上獨占執行。單卡暫忙時等待；僅需求超過任一所選單卡安全容量且任務已有顯存切分適配時，才按宣告的卡數、逐卡顯存預算和相容型號組合申請同機多卡，不把顯存簡單相加或自動改寫訓練腳本。
+用 `gpu_submit` 提交 `queue_id`、`job_id`、參數陣列 `command`、`cwd`、`memory_mib`、`host_memory_mib`、`max_runtime_seconds`、`resume` 和 `disk`。預設在所選 GPU 的核准額度內共用。命令完成 STOP、完整斷點和退出碼 75 的驗證後，宣告 `resume.stop_protocol: checkpoint_exit_75`。需要閒置卡獨占時，明示 `resume.enabled: false`。缺少選擇或共用協定會在提交階段拒絕。佇列的 `allow_external: false` 將共用限制為受協調的作業。多卡須有既有顯存切分、宣告卡數、逐卡額度與相容型號。
 
-`gpu_status` 可讀取原 `job_id`、`request_id`、`attempt` 及停止回執。因舊版顯存餘量不足或本體准入巡檢鎖持續繁忙而完整儲存後以 `exit 75` 讓路的 `failed` 作業，在用完自動重試額度後，可請使用者逐次確認這些身分，再以 `gpu_recover` 傳送 `recovery_confirmed: true`。排程器驗證舊租約、斷點與剩餘時間，沿用原作業重新排隊。每張回執只核准一個後續 attempt。實際顯存超額 `GPU_memory_budget_exceeded` 禁止自動與人工續跑。
+`gpu_status` 提供原 `job_id`、`request_id`、`attempt`、停止和退出回執及 `worker_release_id`。經明確授權後，同一次主機啟動中能證明目標從未啟動的提交，可用 `gpu_recover` 的 `attempt: 0` 接回。正數嘗試須有相符的 STOP、退出碼 75、同次斷點與剩餘預算。符合條件的舊版資源停止可走既有授權路徑，重送確認會回傳原恢復回執。未知中斷與實際超額須核查。已啟用的發行可從 `gpu_prepare` 回執讀取。
 
 選填 `job.gpu_memory_pool_mib_per_gpu`，依分配順序提供每卡正整數 MiB，各卡上限為宣告峰值。單卡填一項。准入後，配合的訓練程式從 `GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU` 讀取 JSON 陣列，在原程序暖機並重用配置。實際用量計入既有預留，共用租約帳本格式相同。
+
+在 GPU 型號和容量相同的佇列中，單卡斷點作業可用 `job.memory_estimate: {workload_key, observed_peak_mib?}` 啟用實測估算。負載識別碼應涵蓋模型、批次、精度、資料形狀與執行環境。選填峰值是整個作業程序群組在卡上實測的 MiB。MCP 也會重用相同負載與所選硬體的已完成作業峰值。估算加入 25% 或 256 MiB 的較大餘裕，向上取整至 256 MiB，並受 `memory_mib` 上限約束。缺少實測時採用授權上限。用量超過估算時，worker 請求儲存斷點，並在儲存期間繼續監控硬上限。用量在硬上限內，並具備同次嘗試的完整 exit 75 斷點、剩餘重試額度和足夠執行時間時，才會擴大預留並重新准入。`gpu_status` 會顯示估算、依據與實測峰值。
+
+首次缺少可信峰值時，用既有工具另外提交經使用者授權的試跑。
+
+1. 先透過 `gpu_status` 核對同一負載識別碼與所選 GPU 硬體的可信完成紀錄。缺少紀錄時，由使用者明確核准試跑命令、GPU 選擇、時限、顯存、主機記憶體和磁碟額度。試跑使用正式作業的模型、批次、精度、執行環境與最大輸入形狀，並完成第一次 optimizer step 和其他顯存峰值階段再回報成功。
+2. 用 `gpu_submit` 提交獨立的 `job_id`、已核准的試跑 `command`、隔離的輸出與斷點、`resume: {stop_protocol: "checkpoint_exit_75", max_restarts: 0}` 和 `memory_estimate: {workload_key}`。沒有歷史量測的試跑依核准的 `memory_mib` 上限預留。
+3. 用 `gpu_status` 確認狀態為 `completed`、`last_attempt.returncode` 是 `0`、`last_attempt.reason` 是 `null`，並核對試跑已涵蓋指定階段。讀取正值 `gpu_memory.observed_peak_mib`，也就是同一次取樣中，所選卡上的作業 Linux 程序群組顯存合計峰值。階段短於 worker 預設的 5 秒取樣間隔時，使用反覆執行的 `nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory --format=csv,noheader,nounits` 獨立驗證。用執行中作業的 `target_pid` 和 `ps -o pgid= -p <pid>` 核對程序群組，只加總同組用量。
+4. 正式作業沿用負載識別碼，將驗證後的峰值填入 `job.memory_estimate.observed_peak_mib`，由估算器套用既有餘裕與硬上限。量測或階段覆蓋尚未核實時省略該欄位，缺少可信歷史時依原核准上限預留。估算作業的自動重試須有同次嘗試的有效斷點、乾淨的 `exit 75`、剩餘執行時間和重試額度。
 
 准入優先填入能容納需求的最小顯存空檔，UUID 鎖忙時嘗試其他已核准的卡。多卡須取得全部租約並通過重新取樣才啟動。顯存餘量只控制准入，已執行作業按自身實際顯存用量核對額度，外部用量升高時繼續持有原租約。執行中的 worker 在資源取樣前後以共享鎖讀取租約帳本。鎖暫忙、帳本在取樣中變動或取樣中的程序剛退出時，下一輪重新巡檢。連續 120 秒仍無法驗證時，依 STOP 協定停止本次嘗試。帳本損毀或有效樣本確認資源超限時直接觸發停止流程。作業准入與磁碟額度更新使用獨占鎖。
 
@@ -122,9 +131,11 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 
 動態適配從 `GPU_BACKFILL_HELPER_DIR` 載入 `disk.py`，使用 `DiskBudget.from_environment().reserve(growth_mib, checkpoint_mib, {"step": n, "files": [絕對輸出檔案路徑]})` 等待確認後再進行超出舊額度的寫入。`files` 提供仍存在的累計兌現輸出憑據；只按核實的實際配置區塊減額，稀疏長度、硬連結和外部檔案不抵扣。斷點 helper 在寫入新內容前核對並申請所需儲存額度；拒絕/逾時不能繼續該次寫入，適配器須處理拒絕並沿 STOP 協議儲存讓路。儲存額度缺少較小未來狀態的證明時不減額。未接執行報告的任務按自身宣告峰值預留，不能宣稱自動縮減。狀態顯示有效分項、依據概要、序號及空閒/總預留；5.2.0 使用新狀態版本，舊欄位/舊協調根明確拒絕，升級須另行核驗全部 consumer 和完整斷點後交接，不熱改或收養舊 worker。
 
+主機記憶體准入會核算已核准的 RAM 預留。新作業執行中從 `/proc` 加總目標程序群組的比例常駐記憶體（PSS），實際超出作業上限時停止。一般的 `MemAvailable` 波動只影響新准入。可用 RAM 耗盡或持續 15 秒低於 256 MiB 時，記錄獨立的整機緊迫停止原因。`last_host_sample` 可供核查。強制終止與前次嘗試的斷點不能觸發自動重試。
+
 支援恢復的任務需透過 STOP 檔案、checkpoint 目錄、請求/attempt 身分及 resume 路徑協作；完整儲存後以退出碼 75 讓路。多卡任務自行保證全部 rank 一致儲存，內容完整性驗證不證明訓練狀態語義完整。`gpu_status` 查詢狀態，`gpu_cancel` 只取消自己的指定任務，`gpu_queue_control` 暫停/恢復佇列；暫停阻止新啟動，外部任務不被停止。佇列、日誌和斷點持久化，關閉聊天或 SSH 斷線後繼續背景執行；worker 被強制終止或伺服器重啟後需核驗，不靜默從零重訓。
 
-`command[0]` 必須是現存可執行檔的絕對路徑，Python 任務使用專案既有解譯器。多卡請求必須填寫非空、無重複的 `multi_gpu.compatible_models`，使用探測清單的完整型號名稱，實際分配僅限這些型號。恢復預設關閉；僅在任務接好完整儲存/恢復後設定 `resume: {enabled: true}`，可宣告 `grace_seconds`（1—600）和 `max_restarts`。Python 適配器從環境 `GPU_BACKFILL_HELPER_DIR` 載入 `checkpoint.py`，呼叫 `Checkpoint.from_environment()`；`load_bytes()` 回傳狀態位元組與進度，`save_bytes(payload, {"step": n})` 提交完整狀態，`exit_if_requested(save_callback)` 在 STOP 時儲存並以 75 退出。任務自行序列化並恢復模型、最佳化器、資料游標等全部狀態。
+`command[0]` 須是現有可執行檔的絕對路徑，Python 作業使用專案既有解譯器。配合的程式從 `GPU_BACKFILL_HELPER_DIR` 呼叫 `Checkpoint.from_environment()`、`load_bytes()`、`save_bytes(payload, {"step": n})` 和 `exit_if_requested(save_callback)`。作業自行保存與恢復模型、最佳化器、資料游標等全部狀態。共用 `resume` 可指定 `grace_seconds`（1–600）和 `max_restarts`。多卡用探測清單中無重複的完整型號填入 `multi_gpu.compatible_models`。
 
 驗證證據須區分儲存庫靜態合約、隔離 Linux 測試、真實宿主載入和真實 GPU 行為；前兩層通過不代表後兩層已驗證。
 

@@ -38,7 +38,7 @@ test('schema validates nested budgets before any target execution', async () => 
   const handle = createHandler(async (_target, request) => { calls++; return request; });
   await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
   await handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  const base = { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q', job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 4096, max_runtime_seconds: null, disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 } } };
+  const base = { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q', job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 4096, host_memory_mib: 128, max_runtime_seconds: null, resume: { enabled: false }, disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 } } };
   const invoke = (args) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gpu_submit', arguments: args } });
   assert.equal((await invoke({ ...base, job: { ...base.job, memory_mib: true } })).error.code, -32602);
   assert.equal((await invoke({ ...base, job: { ...base.job, multi_gpu: { sharding_supported: false, gpu_count: 2, memory_mib_per_gpu: [2048, 2048], compatible_models: ['NVIDIA A100'] } } })).error.code, -32602);
@@ -51,6 +51,38 @@ test('schema validates nested budgets before any target execution', async () => 
   assert.equal(calls, 1);
 });
 
+test('new jobs require the shared STOP contract or an explicit exclusive request', async () => {
+  const { createHandler } = require(entry);
+  const calls = [];
+  const handle = createHandler(async (_target, request) => { calls.push(request); return request; });
+  const initialized = await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' }
+  } });
+  const listed = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  const job = { job_id: 'job', command: ['/env/bin/python', 'task.py'], cwd: '/project',
+    memory_mib: 2048, host_memory_mib: 128, max_runtime_seconds: 60,
+    disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 } };
+  const submit = (changes) => handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: {
+    name: 'gpu_submit', arguments: { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q',
+      job: { ...job, ...changes } }
+  } });
+  const protocol = { stop_protocol: 'checkpoint_exit_75' };
+  for (const invalid of [{}, { resume: { enabled: true } }, { resume: { stop_protocol: 'manual_checkpoint' } },
+    { resume: { enabled: false, ...protocol } }]) {
+    const result = await submit(invalid);
+    assert.equal(result.error?.code, -32602);
+    assert.match(result.error.message, /checkpoint_exit_75.*exclusive/i);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await submit({ resume: protocol })).result?.isError, false);
+  assert.equal((await submit({ resume: { enabled: false } })).result?.isError, false);
+  assert.deepEqual(calls.map((call) => call.job.resume), [protocol, { enabled: false }]);
+  assert.match(initialized.result.instructions, /sharing by default/i);
+  const schema = listed.result.tools.find((item) => item.name === 'gpu_submit').inputSchema.properties.job;
+  assert.ok(schema.required.includes('resume'));
+  assert.equal(schema.properties.resume.properties.stop_protocol.const, 'checkpoint_exit_75');
+});
+
 test('recovery requires explicit approval of the original request and settled attempt', async () => {
   const { createHandler } = require(entry);
   const calls = [];
@@ -60,14 +92,39 @@ test('recovery requires explicit approval of the original request and settled at
     request_id: 'f'.repeat(64), attempt: 1, recovery_confirmed: true };
   const recover = (args) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call',
     params: { name: 'gpu_recover', arguments: args } });
-  for (const change of [{ recovery_confirmed: false }, { request_id: 'another' }, { attempt: 0 }, { max_restarts: 1 }]) {
+  for (const change of [{ recovery_confirmed: false }, { request_id: 'another' }, { attempt: -1 }, { max_restarts: 1 }]) {
     assert.equal((await recover({ ...control, ...change })).error.code, -32602);
   }
   assert.equal(calls.length, 0);
   const result = await recover(control);
   assert.equal(result.result.isError, false);
-  assert.deepEqual(calls, [{ action: 'recover', job_id: 'job', request_id: control.request_id,
-    attempt: 1, recovery_confirmed: true }]);
+  assert.equal((await recover({ ...control, attempt: 0 })).result.isError, false);
+  assert.deepEqual(calls, [1, 0].map((attempt) => ({ action: 'recover', job_id: 'job', request_id: control.request_id,
+    attempt, recovery_confirmed: true })));
+});
+
+test('submission accepts a measured single-GPU memory estimate under a declared cap', async () => {
+  const { createHandler } = require(entry);
+  const calls = [];
+  const handle = createHandler(async (_target, request) => { calls.push(request); return request; });
+  await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' }
+  } });
+  const estimate = { workload_key: 'a'.repeat(64), observed_peak_mib: 1000 };
+  const submit = (memory_estimate) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+    name: 'gpu_submit', arguments: { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q',
+      job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 4096, host_memory_mib: 128,
+        max_runtime_seconds: null, resume: { stop_protocol: 'checkpoint_exit_75' }, memory_estimate,
+        disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 } } }
+  } });
+  for (const bad of [{ workload_key: 'unbound' }, { ...estimate, observed_peak_mib: 0 }, { ...estimate, initial_mib: 2048 }]) {
+    assert.equal((await submit(bad)).error?.code, -32602);
+  }
+  assert.equal(calls.length, 0);
+  const accepted = await submit(estimate);
+  assert.equal(accepted.result?.isError, false);
+  assert.deepEqual(calls[0].job.memory_estimate, estimate);
+  assert.equal(calls[0].job.memory_mib, 4096);
 });
 
 for (const [label, models] of [['missing', undefined], ['empty', []], ['duplicate', ['NVIDIA A100', 'NVIDIA A100']]]) {
@@ -80,7 +137,7 @@ for (const [label, models] of [['missing', undefined], ['empty', []], ['duplicat
     if (models !== undefined) multi.compatible_models = models;
     const response = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gpu_submit', arguments: {
       target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q',
-      job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 140000, max_runtime_seconds: null, disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 }, multi_gpu: multi }
+      job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 140000, host_memory_mib: 128, max_runtime_seconds: null, resume: { enabled: false }, disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 }, multi_gpu: multi }
     } } });
     assert.equal(response.error?.code, -32602);
     assert.match(response.error.message, /compatible_models/);
@@ -96,7 +153,7 @@ test('multi-GPU passes an explicit compatible model set to the target', async ()
   const multi = { sharding_supported: true, gpu_count: 2, memory_mib_per_gpu: [70000, 70000], compatible_models: ['NVIDIA A100', 'NVIDIA H100'] };
   const response = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gpu_submit', arguments: {
     target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q',
-    job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 140000, max_runtime_seconds: null, disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 }, multi_gpu: multi }
+    job: { job_id: 'j', command: ['/env/bin/python', 'train.py'], cwd: '/project', memory_mib: 140000, host_memory_mib: 128, max_runtime_seconds: null, resume: { enabled: false }, disk: { paths: ['/project/output'], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 }, multi_gpu: multi }
   } } });
   assert.equal(response.result.isError, false);
   assert.deepEqual(response.result.structuredContent.job.multi_gpu, multi);

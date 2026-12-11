@@ -3,10 +3,12 @@
 
 const { invoke } = require('./transport');
 
-const VERSION = '5.5.0';
+const VERSION = '5.7.0';
 const PROTOCOL_VERSION = '2025-11-25';
 const MAX_FRAME = 1024 * 1024;
-const instructions = 'GPUBackfill runs authorized jobs on Linux NVIDIA GPUs via local execution or SSH. First call gpu_probe, show the GPU inventory, and ask the user to choose specific cards or all listed cards. Never select cards for the user. Only after their answer call gpu_create_queue with explicit UUIDs, inventory_id and selection_confirmed=true. Default external sharing is enabled. Non-checkpoint jobs require an idle exclusive GPU. Multi-GPU requires existing memory-sharding support and explicit compatible GPU models. Updates never authorize training. Use one coordination root per server. Obtain the server, project root, existing absolute Python interpreter, task command and budgets from the user or their authorized project contract. A successful checkpoint integrity check does not prove training-state completeness. Closing a chat leaves submitted jobs running; worker crashes or server reboots require manual review.';
+const STOP_PROTOCOL = 'checkpoint_exit_75';
+const resumeRequired = 'Shared jobs require verified resume.stop_protocol="checkpoint_exit_75". Use resume.enabled=false to explicitly request an exclusive idle GPU.';
+const instructions = 'GPUBackfill runs authorized jobs on Linux NVIDIA GPUs via local execution or SSH, sharing by default within approved capacity. First call gpu_probe, show the GPU inventory, and ask the user to choose specific cards or all listed cards. Never select cards for the user. Only after their answer call gpu_create_queue with explicit UUIDs, inventory_id and selection_confirmed=true. ' + resumeRequired + ' Multi-GPU requires existing memory-sharding support and explicit compatible GPU models. Updates never authorize training. Use one coordination root per server. Obtain the server, project root, existing absolute Python interpreter, task command and budgets from the user or their authorized project contract. Verify that the task handles STOP, saves complete state, and exits 75 before declaring the protocol. Closing the controller leaves detached workers running. Check status and recovery evidence after a worker or host failure.';
 
 const text = { type: 'string', minLength: 1, maxLength: 8192, pattern: '^[^\u0000]+$' };
 const identifier = { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' };
@@ -19,8 +21,16 @@ const job = object({
   command: { type: 'array', items: text, minItems: 1, maxItems: 256 },
   cwd: { ...text, pattern: '^/[^\u0000]*$' },
   memory_mib: positive,
+  memory_estimate: object({
+    workload_key: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Stable identity of the workload, configuration and runtime.' },
+    observed_peak_mib: { ...positive, description: 'Measured peak for the complete GPU process group, including driver memory.' }
+  }, ['workload_key']),
   max_runtime_seconds: { type: ['number', 'null'], exclusiveMinimum: 0 },
-  resume: object({ enabled: { type: 'boolean' }, grace_seconds: positive, max_restarts: nonnegative }, ['enabled']),
+  resume: { ...object({ enabled: { type: 'boolean', default: true }, stop_protocol: { const: STOP_PROTOCOL },
+    grace_seconds: positive, max_restarts: nonnegative }), description: resumeRequired, oneOf: [
+      { required: ['stop_protocol'], properties: { enabled: { const: true } } },
+      { required: ['enabled'], properties: { enabled: { const: false } }, not: { required: ['stop_protocol'] } }
+    ] },
   multi_gpu: object({ sharding_supported: { const: true }, gpu_count: { ...positive, minimum: 2 }, memory_mib_per_gpu: { type: 'array', items: positive, minItems: 2 }, compatible_models: { type: 'array', items: text, minItems: 1, uniqueItems: true } }, ['sharding_supported', 'gpu_count', 'memory_mib_per_gpu', 'compatible_models']),
   host_memory_mib: positive,
   gpu_memory_pool_mib_per_gpu: { type: 'array', items: positive, minItems: 1,
@@ -28,15 +38,15 @@ const job = object({
   disk: object({ paths: { type: 'array', items: { ...text, pattern: '^/[^\u0000]*$' }, minItems: 1, uniqueItems: true },
     growth_mib: nonnegative, checkpoint_mib: nonnegative, safety_mib: nonnegative },
   ['paths', 'growth_mib', 'checkpoint_mib', 'safety_mib'])
-}, ['job_id', 'command', 'cwd', 'memory_mib', 'max_runtime_seconds', 'disk']);
+}, ['job_id', 'command', 'cwd', 'memory_mib', 'host_memory_mib', 'max_runtime_seconds', 'resume', 'disk']);
 
 const definitions = [
   ['gpu_probe', 'probe', 'Read-only: list all visible NVIDIA GPUs and inventory_id on the specified Linux host. Show this inventory and ask the user which cards to select before creating a queue. This does not upload scripts.', {}, [], true],
   ['gpu_prepare', 'prepare', 'Upload and verify the bundled Linux worker in the selected project, using immutable releases and an atomic active-version pointer. Does not start jobs or restart existing workers.', {}, [], false],
   ['gpu_create_queue', 'create_queue', 'After the user chooses cards, persist a queue bound to their exact GPU UUID set and current inventory_id. Expands neither all-cards nor new hardware automatically. External-task sharing defaults to true. Prepares the bundled worker if needed.', { queue_id: identifier, gpu_uuids: { type: 'array', items: text, minItems: 1, uniqueItems: true }, inventory_id: text, selection_confirmed: { const: true }, allow_external: { type: 'boolean', default: true } }, ['queue_id', 'gpu_uuids', 'inventory_id', 'selection_confirmed'], false],
-  ['gpu_submit', 'submit', 'Submit an explicitly authorized argv command with peak memory and a required task-specific disk contract. Estimate disk growth, complete checkpoint copies and safety from the actual task; never invent a fixed free-space default. Managed paths must be exclusive directories on the same supported filesystem. Adapted tasks use disk.DiskBudget.reserve before extra writes and exact allocated-file receipts to reduce growth reservations. Starts a detached Linux worker. No-checkpoint jobs wait for exclusive idle cards. Multi-GPU requires existing sharding and explicit compatible models when no selected single card can fit.', { queue_id: identifier, job }, ['queue_id', 'job'], false],
+  ['gpu_submit', 'submit', 'Submit an authorized argv command with time, GPU, host memory and task-specific disk budgets. Starts a detached Linux worker. ' + resumeRequired + ' Shared retries require a worker STOP, a complete checkpoint from that attempt, a clean exit 75 and remaining budgets. Homogeneous single-GPU queues support memory_estimate with a workload key and measured process-group peak or verified history, within memory_mib. A measurement trial requires its own authorized command and budgets. Managed write paths are exclusive directories on the same supported filesystem. Adapted tasks use disk.DiskBudget.reserve before extra writes and exact allocated-file receipts to reduce growth reservations. Multi-GPU requires existing sharding and explicit compatible models.', { queue_id: identifier, job }, ['queue_id', 'job'], false],
   ['gpu_status', 'status', 'Read-only: inspect persistent jobs/queue state. Optional queue_id and job_id filter results. Never restarts or adopts abandoned workers.', { queue_id: identifier, job_id: identifier }, [], true],
-  ['gpu_recover', 'recover', 'After explicit user approval, requeue an eligible settled resource stop with a verified checkpoint. Read the original job, request ID and attempt through gpu_status first. Uses the original request and remaining budget, and admits resources again before launching. Repeating authorization for the same receipt does not start another attempt.', { job_id: identifier, request_id: { type: 'string', pattern: '^[a-f0-9]{64}$' }, attempt: positive, recovery_confirmed: { const: true } }, ['job_id', 'request_id', 'attempt', 'recovery_confirmed'], false],
+  ['gpu_recover', 'recover', 'After explicit user approval, recover the original job using its request ID and attempt from gpu_status. Use attempt 0 only for a verifiably unstarted submission. A positive attempt requires verified STOP, exit 75 and a checkpoint. Recovery rechecks leases, evidence and remaining budgets before launching and deduplicates repeat confirmations.', { job_id: identifier, request_id: { type: 'string', pattern: '^[a-f0-9]{64}$' }, attempt: nonnegative, recovery_confirmed: { const: true } }, ['job_id', 'request_id', 'attempt', 'recovery_confirmed'], false],
   ['gpu_cancel', 'cancel', 'Cancel only the specified GPUBackfill job. A running task receives its own STOP request and may be terminated after its grace period. Never signals external processes and never restarts a cancelled job.', { job_id: identifier }, ['job_id'], false],
   ['gpu_queue_control', 'queue_control', 'Pause or resume admission for an existing queue. Running jobs continue; paused queues start no further attempts until resumed.', { queue_id: identifier, paused: { type: 'boolean' } }, ['queue_id', 'paused'], false]
 ];
@@ -100,10 +110,16 @@ function createHandler(execute = invoke) {
     const index = definitions.findIndex(([name]) => name === message.params?.name);
     if (index < 0) return error(-32602, 'Unknown GPUBackfill tool');
     const args = message.params.arguments || {};
+    const action = definitions[index][1];
+    const resume = args.job?.resume;
+    if (action === 'submit' && args.job && (resume?.enabled === false
+      ? Object.hasOwn(resume, 'stop_protocol') : resume?.stop_protocol !== STOP_PROTOCOL)) {
+      return error(-32602, resumeRequired);
+    }
     try { validate(tools[index].inputSchema, args); } catch (failure) { return error(-32602, failure.message); }
     const { target: destination, ...request } = args;
     try {
-      const result = await execute(destination, { ...request, action: definitions[index][1] });
+      const result = await execute(destination, { ...request, action });
       return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result, isError: false } };
     } catch (failure) {
       const result = { content: [{ type: 'text', text: failure.message }], isError: true };

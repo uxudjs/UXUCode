@@ -82,7 +82,7 @@ const definitions = [
   },
   {
     readmeMarker: '# 🇺🇸 English',
-    readmeNext: '## Star History',
+    readmeNext: '## Repository checks',
     readmePlanning: 'when the request is already clear, you can go directly to `plan`',
     guidePlanning: 'the request is clear and needs a dependency-ordered implementation plan',
     readmeBacklink: '[Back to README](../README.md)',

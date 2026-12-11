@@ -287,8 +287,10 @@ test('real Linux workers survive control disconnect and stay pinned across relea
       : spawn(command, args, { ...options, env: { ...process.env, PATH: mockPath } });
   };
   let files = transport.loadBundle();
+  let bootstrap;
   const initialFiles = files;
-  const call = request => transport.invoke(selected, request, { platform: 'linux', spawn: mockedSpawn, files });
+  const initialBootstrap = bootstrap;
+  const call = request => transport.invoke(selected, request, { platform: 'linux', spawn: mockedSpawn, files, bootstrap });
   const terminal = new Set(['completed', 'failed', 'cancelled', 'needs_verification']);
   const jobs = [];
   async function waitFor(jobId, accept, limit = 14000) {
@@ -307,6 +309,7 @@ test('real Linux workers survive control disconnect and stay pinned across relea
   function job(jobId, code) {
     fs.mkdirSync(path.join(item.directory, jobId + '-output'), { recursive: true });
     return { job_id: jobId, cwd: item.root, command: [interpreter, '-I', '-B', '-c', code], memory_mib: 512,
+      host_memory_mib: 128,
       disk: { paths: [linuxPath(path.join(item.directory, jobId + '-output'))], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 },
       max_runtime_seconds: 90, resume: { enabled: false, grace_seconds: 1, max_restarts: 0 } };
   }
@@ -350,24 +353,32 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     const kept = await waitFor('keep-running', value => terminal.has(value.status));
     assert.equal(kept.status, 'completed', JSON.stringify(kept));
     assert.equal(fs.readFileSync(path.join(item.directory, 'completed-marker'), 'utf8'), 'done');
-    await call({ action: 'queue_control', queue_id: 'integration', paused: true });
+    const nextGPU = probe.gpus.find(card => !pinned.gpu_uuids.includes(card.uuid));
+    await call({ action: 'create_queue', queue_id: 'adaptive', gpu_uuids: [nextGPU.uuid],
+      inventory_id: probe.inventory_id, selection_confirmed: true });
+    await call({ action: 'queue_control', queue_id: 'adaptive', paused: true });
     const recordRelease = stopSetup + 'import json; ' +
       'Path("resumed-marker").write_text(json.dumps([os.environ["GPU_BACKFILL_HELPER_DIR"], ' +
       'json.loads(os.environ["GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU"])]))\n' +
       'finish=Path("finish-pool")\nwhile time.monotonic()<end and not stop.exists() and not finish.exists(): time.sleep(0.05)\n';
-    await call({ action: 'submit', queue_id: 'integration',
-      job: { ...job('paused', recordRelease), gpu_memory_pool_mib_per_gpu: [438] } });
+    const adaptive = await call({ action: 'submit', queue_id: 'adaptive',
+      job: { ...job('paused', recordRelease), memory_mib: 1024, resume: { stop_protocol: 'checkpoint_exit_75', max_restarts: 1 },
+        memory_estimate: { workload_key: 'b'.repeat(64), observed_peak_mib: 512 },
+        gpu_memory_pool_mib_per_gpu: [384] } });
+    assert.equal(adaptive.gpu_memory.estimate_mib, 768);
     jobs.push('paused');
     await waitFor('paused', value => value.status === 'waiting');
     assert.equal(fs.existsSync(path.join(item.directory, 'resumed-marker')), false);
-    await call({ action: 'queue_control', queue_id: 'integration', paused: false });
+    await call({ action: 'queue_control', queue_id: 'adaptive', paused: false });
     const marker = path.join(item.directory, 'resumed-marker');
     await waitFor('paused', value => value.status === 'running' && fs.existsSync(marker));
     const fromOldRelease = await transport.invoke(selected, { action: 'status', job_id: 'paused' },
-      { platform: 'linux', spawn: mockedSpawn, files: initialFiles });
+      { platform: 'linux', spawn: mockedSpawn, files: initialFiles, bootstrap: initialBootstrap });
     assert.equal(fromOldRelease.jobs[0].status, 'running');
     assert.equal(fromOldRelease.jobs[0].disk.effective.total_mib, 11);
-    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), [upgraded.release_dir, [438]]);
+    assert.equal(fromOldRelease.jobs[0].gpu_memory.estimate_mib, 768);
+    assert.equal(fromOldRelease.jobs[0].worker_release_id, upgraded.release_id);
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), [upgraded.release_dir, [384]]);
     assert.equal((await waitFor('cancel-me', value => value.status === 'running')).worker_pid, pinned.worker_pid);
     fs.writeFileSync(path.join(item.directory, 'finish-pool'), '');
     const resumed = await waitFor('paused', value => terminal.has(value.status));
@@ -381,6 +392,114 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     for (const id of jobs) {
       await call({ action: 'cancel', job_id: id }).catch(() => {});
       await waitFor(id, value => terminal.has(value.status), 10000);
+    }
+  }
+});
+
+test('a blank Linux project shares a busy GPU and replays a round after MCP disconnects', {
+  skip: process.platform === 'linux' ? linuxOnly.skip : 'Requires local Linux process-group telemetry', timeout: 150000
+}, async () => {
+  const item = fixture();
+  const output = path.join(item.directory, 'output');
+  const bin = path.join(item.directory, 'bin');
+  fs.mkdirSync(output);
+  fs.mkdirSync(bin);
+  const workload = path.join(item.directory, 'rounds.py');
+  fs.copyFileSync(path.join(__dirname, 'fixtures/gpu-backfill-rounds.py'), workload);
+  const python = path.join(repo, '.venv/bin/python');
+  const gpu = 'GPU-round-fixture';
+  const statusPath = path.join(item.directory, '.gpubackfill/jobs/rounds/status.json');
+  const smi = path.join(bin, 'nvidia-smi');
+  fs.writeFileSync(smi, `#!${python}\n` + `
+import json, os, sys
+from pathlib import Path
+if any(arg.startswith('--query-gpu=') for arg in sys.argv):
+    print('0, ${gpu}, Fixture NVIDIA GPU, 24000, 20000, 25')
+else:
+    print('${gpu}, ${process.pid}, 1600')
+    try:
+        state = json.loads(Path(${JSON.stringify(statusPath)}).read_text())
+        pid = state['target_pid']
+        if state['status'] in ('running', 'stopping') and os.getpgid(pid) == pid:
+            print(f'${gpu}, {pid}, 1800')
+    except (KeyError, OSError):
+        pass
+`, { mode: 0o700 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const target = { root: item.root, python };
+
+  function mcp(name, args = {}) {
+    // Each call launches a fresh client process and closes its stdio connection.
+    const messages = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+        protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'rounds-fixture', version: '1' }
+      } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: { target, ...args } } }
+    ];
+    const result = spawnSync(process.execPath, [path.join(repo, 'Codex/mcp/GPUBackfill/server.js')], {
+      input: messages.map(JSON.stringify).join('\n') + '\n', env, encoding: 'utf8', timeout: 25000
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    return result.stdout.trim().split('\n').map(JSON.parse).find((reply) => reply.id === 2);
+  }
+
+  const probe = mcp('gpu_probe').result.structuredContent;
+  assert.equal(probe.gpus[0].processes[0].pid, process.pid);
+  assert.equal(mcp('gpu_create_queue', { queue_id: 'round-queue', gpu_uuids: [gpu],
+    inventory_id: probe.inventory_id, selection_confirmed: true }).result.isError, false);
+  const job = { job_id: 'rounds', command: [python, workload, output, '2', '1.5'], cwd: item.root,
+    memory_mib: 4096, host_memory_mib: 64, max_runtime_seconds: 120,
+    resume: { stop_protocol: 'checkpoint_exit_75', grace_seconds: 10, max_restarts: 1 },
+    memory_estimate: { workload_key: 'e'.repeat(64), observed_peak_mib: 1000 },
+    disk: { paths: [output], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 } };
+  const submit = () => mcp('gpu_submit', { queue_id: 'round-queue', job });
+  const terminal = new Set(['completed', 'cancelled', 'failed', 'needs_verification']);
+  const read = (pathname) => JSON.parse(fs.readFileSync(pathname, 'utf8'));
+  try {
+    const currentPath = path.join(item.directory, '.gpubackfill/current.json');
+    const current = fs.readFileSync(currentPath, 'utf8');
+    const unverified = { ...job };
+    delete unverified.resume;
+    const alternate = transport.loadBundle();
+    alternate['worker.py'] += '\n# Unverified direct CLI submission fixture\n';
+    await assert.rejects(transport.invoke(target, { action: 'submit', queue_id: 'round-queue', job: unverified }, {
+      platform: 'linux', files: alternate, spawn: (command, args, options) => spawn(command, args, { ...options, env })
+    }), /checkpoint_exit_75.*exclusive/);
+    assert.equal(fs.readFileSync(currentPath, 'utf8'), current);
+    assert.equal(fs.existsSync(statusPath), false);
+
+    const queued = submit().result;
+    assert.equal(queued.isError, false, JSON.stringify(queued));
+    assert.equal(queued.structuredContent.gpu_memory.estimate_mib, 1280);
+    const deadline = Date.now() + 80000;
+    while (!terminal.has(read(statusPath).status) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    const settled = mcp('gpu_status', { job_id: 'rounds' }).result.structuredContent.jobs[0];
+    assert.equal(settled.status, 'completed', JSON.stringify(settled));
+    assert.equal(settled.attempt, 2);
+    assert.equal(settled.last_attempt.returncode, 0);
+    assert.equal(settled.gpu_memory.estimate_mib, 2304);
+    assert.match(settled.worker_release_id, /^[a-f0-9]{64}$/);
+    const first = path.join(path.dirname(statusPath), 'attempts/attempt-0001');
+    assert.deepEqual(read(path.join(first, 'STOP')), { reason: 'GPU_memory_estimate_exceeded' });
+    assert.equal(read(path.join(first, 'receipt.json')).returncode, 75);
+    assert.equal(read(path.join(output, 'result.json')).completed, 2);
+    const ledger = path.join(output, 'work.jsonl');
+    const before = fs.readFileSync(ledger, 'utf8');
+    const work = before.trim().split('\n').map(JSON.parse);
+    const replayed = work.filter((event) => event.attempt === 'attempt-0001' && work.some((other) =>
+      other.attempt === 'attempt-0002' && other.round === event.round && other.part === event.part));
+    assert.ok(replayed.length > 0, 'partial work is visible and is replayed from the whole-round checkpoint');
+    assert.match(submit().result.content[0].text, /job ID already exists/);
+    assert.equal(fs.readFileSync(ledger, 'utf8'), before);
+  } finally {
+    if (fs.existsSync(statusPath) && !terminal.has(read(statusPath).status)) {
+      assert.equal(mcp('gpu_cancel', { job_id: 'rounds' }).result.isError, false);
+      const deadline = Date.now() + 25000;
+      while (!terminal.has(read(statusPath).status) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
     }
   }
 });

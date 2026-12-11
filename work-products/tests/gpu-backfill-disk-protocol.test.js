@@ -9,7 +9,7 @@ async function session() {
     protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'disk-test', version: '1' }
   } });
   const job = { job_id: 'disk', command: ['/env/bin/python', 'task.py'], cwd: '/project',
-    memory_mib: 1024, max_runtime_seconds: null };
+    memory_mib: 1024, host_memory_mib: 128, max_runtime_seconds: null, resume: { enabled: false } };
   const submit = (value) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
     name: 'gpu_submit', arguments: { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'q', job: value }
   } });

@@ -171,11 +171,11 @@ def main(envelope):
     if not isinstance(root_value, str) or root_value == "/" or os.path.normpath(root_value) != root_value:
         raise ValueError("Invalid project root")
     root = safe_path(root_value, "directory")
-    if request["action"] == "recover":
+    if request["action"] in ("submit", "recover"):
         worker = load_worker(files, None)
         return worker.dispatch(request, prepare_release=lambda: ensure_release(root, files, release_id)[0])
     release = None
-    if request["action"] in ("prepare", "create_queue", "submit"):
+    if request["action"] in ("prepare", "create_queue"):
         release, updated = ensure_release(root, files, release_id)
         if request["action"] == "prepare":
             return {"product": "GPUBackfill", "release_id": release_id, "release_dir": str(release), "updated": updated}

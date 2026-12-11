@@ -31,7 +31,7 @@ const definitions = [
   },
   {
     marker: '# 🇺🇸 English',
-    next: '## Star History',
+    next: '## Repository checks',
     headings: ['## What It Does', '## Choose a Host', '## Quick Installation', '## First Use and Verification', '## Updating', '## Complete Guide', '## Acknowledgements'],
     guide: 'docs/USAGE.en.md',
     linkText: 'Read the complete English usage guide',
@@ -94,8 +94,9 @@ function validateReadme(readme) {
   definitions.forEach((definition, index) => {
     const section = sections[index];
     requireOrdered(section, definition.headings, definition.marker + ': user journey', failures);
+    const purpose = sectionBetween(section, definition.headings[0], definition.headings[1]);
     for (const pattern of environmentContracts[index]) {
-      if (!pattern.test(section)) {
+      if (!pattern.test(purpose)) {
         failures.push(definition.marker + ': environment isolation contract is missing ' + pattern);
       }
     }
@@ -103,6 +104,9 @@ function validateReadme(readme) {
     const install = sectionBetween(section, definition.headings[2], definition.headings[3]);
     const verify = sectionBetween(section, definition.headings[3], definition.headings[4]);
     const update = sectionBetween(section, definition.headings[4], definition.headings[5]);
+    const gpu = sectionBetween(verify, '## GPUBackfill');
+    requireOrdered(gpu, ['gpu_probe', 'gpu_create_queue', 'checkpoint_exit_75', 'gpu_submit', 'worker_release_id', 'gpu_recover'],
+      definition.marker + ': GPUBackfill quickstart', failures);
     for (const [name, scope] of [['installation', install], ['verification', verify], ['update', update]]) {
       requireOrdered(scope, ['### Claude Code', '### Codex CLI', '### OpenClaw'], definition.marker + ': ' + name + ' hosts', failures);
     }
@@ -246,12 +250,19 @@ function validateReadme(readme) {
   if (new Set(headingSignatures).size !== 1) {
     failures.push('README language sections do not share the same heading structure');
   }
+  const checks = sectionBetween(readme, '## Repository checks');
+  requireOrdered(checks, ['node scripts/validate-all.js', 'git diff --check'], 'README repository checks', failures);
   return failures;
 }
 
 function main() {
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   const failures = validateReadme(readme);
+  for (const [, link] of readme.matchAll(/\[[^\]\r\n]+\]\(([^)\s]+)\)/g)) {
+    if (!/^(?:https?:\/\/|#)/.test(link) && !fs.existsSync(path.resolve(root, link.split('#')[0]))) {
+      failures.push('README relative link does not resolve: ' + link);
+    }
+  }
   if (failures.length) {
     console.error('README user-journey validation failed:');
     failures.forEach((failure) => console.error('- ' + failure));

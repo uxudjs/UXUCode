@@ -83,6 +83,14 @@ test('native Codex loads the installed GPUBackfill manifest and discovers its to
       'gpu_cancel', 'gpu_create_queue', 'gpu_prepare', 'gpu_probe',
       'gpu_queue_control', 'gpu_recover', 'gpu_status', 'gpu_submit'
     ]);
+    const input = gpu.tools.gpu_submit.inputSchema.properties.job.properties.memory_estimate;
+    assert.deepEqual(input.required, ['workload_key']);
+    assert.equal(input.properties.observed_peak_mib.minimum, 1);
+    const submission = gpu.tools.gpu_submit.inputSchema.properties.job;
+    assert.ok(submission.required.includes('resume'));
+    assert.ok(submission.required.includes('host_memory_mib'));
+    assert.equal(submission.properties.resume.properties.stop_protocol.const, 'checkpoint_exit_75');
+    assert.equal(gpu.tools.gpu_recover.inputSchema.properties.attempt.minimum, 0);
   } finally {
     for (const request of pending.values()) clearTimeout(request.timer);
     if (child && child.exitCode === null) {

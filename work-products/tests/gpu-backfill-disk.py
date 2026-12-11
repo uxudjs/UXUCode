@@ -36,7 +36,8 @@ class DiskTests(unittest.TestCase):
         output = self.root / identifier
         output.mkdir(exist_ok=True)
         value = dict(job_id=identifier, command=[sys.executable, '-B', '-c', 'pass'], cwd=str(self.root),
-                     memory_mib=1024, max_runtime_seconds=None, resume={'enabled': True},
+                     memory_mib=1024, host_memory_mib=128, max_runtime_seconds=None,
+                     resume={'stop_protocol': 'checkpoint_exit_75'},
                      disk=dict(paths=[str(output)], growth_mib=8, checkpoint_mib=2, safety_mib=1))
         value.update(changes)
         return worker.validate_job(value, self.root, self.queue)

@@ -30,7 +30,7 @@ const mcp = readJson('.mcp.json');
 
 if (manifest) {
   if (manifest.name !== 'uxu-code') fail('manifest: unexpected plugin name');
-  if (manifest.version !== '5.5.0') fail('manifest: expected version 5.5.0');
+  if (manifest.version !== '5.7.0') fail('manifest: expected version 5.7.0');
   if (manifest.skills !== './skills/') fail('manifest: skills must be ./skills/');
   if (manifest.hooks !== './hooks/hooks.json') fail('manifest: hooks must be ./hooks/hooks.json');
   if (manifest.mcpServers !== './.mcp.json') fail('manifest: mcpServers must be ./.mcp.json');

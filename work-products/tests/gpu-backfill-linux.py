@@ -45,8 +45,11 @@ class Contracts(unittest.TestCase):
         output.mkdir(exist_ok=True)
         result = dict(disk=dict(paths=[str(output)], growth_mib=8, checkpoint_mib=2, safety_mib=1),
                       job_id='job', command=[sys.executable, '-c', 'pass'],
-                      cwd=str(self.root), memory_mib=2000, max_runtime_seconds=10)
+                      cwd=str(self.root), memory_mib=2000, host_memory_mib=128, max_runtime_seconds=10,
+                      resume={'enabled': False})
         result.update(extra)
+        if result['resume'].get('enabled') is True:
+            result['resume'] = {'stop_protocol': 'checkpoint_exit_75', **result['resume']}
         return result
 
     def queue(self, cards=None, **extra):
@@ -104,6 +107,27 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.queue(gpu_uuids=['GPU-unknown'], queue_id='other')
 
+    def test_submit_rejects_unverified_resume_before_creating_a_job(self):
+        self.queue()
+        base = self.root / '.gpubackfill'
+        for resume in (None, {'enabled': True}, {'stop_protocol': 'manual_checkpoint'},
+                       {'enabled': False, 'stop_protocol': 'checkpoint_exit_75'}):
+            with self.subTest(resume=resume):
+                request = self.request()
+                if resume is None:
+                    request.pop('resume', None)
+                else:
+                    request['resume'] = resume
+                with self.assertRaisesRegex(ValueError, 'checkpoint_exit_75.*exclusive'):
+                    self.submit(request)
+                self.assertFalse((base / 'jobs/job').exists())
+        self.submit(self.request(resume={'stop_protocol': 'checkpoint_exit_75'}))
+        saved = worker._read(base / 'jobs/job/request.json')
+        self.assertTrue(saved['resume']['enabled'])
+        self.assertEqual(saved['resume']['stop_protocol'], 'checkpoint_exit_75')
+        self.submit(self.request(job_id='exclusive', resume={'enabled': False}))
+        self.assertFalse(worker._read(base / 'jobs/exclusive/request.json')['resume']['enabled'])
+
     def test_request_validation_and_no_automatic_multicard(self):
         self.queue()
         self.submit()
@@ -153,6 +177,99 @@ class Contracts(unittest.TestCase):
             self.assertIsNone(worker.acquire(self.root, dict(request, job_id='another'), 'attempt-0001'))
         finally:
             reservation.close()
+
+    def test_host_available_drop_blocks_new_admission_without_stopping_live_groups(self):
+        queue = self.queue()['queue']
+        request = worker.validate_job(self.request(host_memory_mib=16000,
+                                      resume={'stop_protocol': 'checkpoint_exit_75'}), self.root, queue)
+        another = worker.validate_job(self.request(job_id='peer', host_memory_mib=16000,
+                                      resume={'stop_protocol': 'checkpoint_exit_75'}), self.root, queue)
+        with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE,
+                              start_new_session=True) as first, \
+                subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE,
+                                 start_new_session=True) as second:
+            leases = [worker.acquire(self.root, item, 'attempt-0001') for item in (request, another)]
+            try:
+                for lease, process in zip(leases, (first, second)):
+                    self.assertIsNotNone(lease)
+                    lease.set_process(process.pid)
+                available = dict(sample(), host_memory_mib=18000)
+                with mock.patch.object(worker, 'snapshot', return_value=available):
+                    self.assertIsNone(worker.acquire(self.root, dict(request, job_id='waiting'), 'attempt-0001'))
+                    self.assertEqual([worker._pressure(self.root, item, lease)
+                                      for item, lease in zip((request, another), leases)], [None, None])
+
+                clock = [100]
+                with mock.patch.object(worker.time, 'monotonic', side_effect=lambda: clock[0]):
+                    available['host_memory_mib'] = 100
+                    with mock.patch.object(worker, 'snapshot', return_value=available):
+                        self.assertIsNone(worker._pressure(self.root, request, leases[0]))
+                        clock[0] += 5
+                        available['host_memory_mib'] = 18000
+                        self.assertIsNone(worker._pressure(self.root, request, leases[0]))
+                        clock[0] += 60
+                        available['host_memory_mib'] = 100
+                        self.assertIsNone(worker._pressure(self.root, request, leases[0]))
+                        clock[0] += 20
+                        self.assertEqual(worker._pressure(self.root, request, leases[0]), 'host_memory_critical')
+            finally:
+                for lease in leases:
+                    if lease is not None:
+                        lease.close()
+                first.stdin.close()
+                second.stdin.close()
+
+    def test_host_memory_budget_uses_the_live_process_group(self):
+        queue = self.queue()['queue']
+        request = worker.validate_job(self.request(host_memory_mib=8,
+                                      resume={'stop_protocol': 'checkpoint_exit_75'}), self.root, queue)
+        reservation = worker.acquire(self.root, request, 'attempt-0001')
+        self.addCleanup(reservation.close)
+        code = "import sys; data=b'x' * (32 * 1024 * 1024); print('ready', flush=True); sys.stdin.read()"
+        with subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              start_new_session=True) as target:
+            try:
+                self.assertEqual(target.stdout.readline(), b'ready\n')
+                reservation.set_process(target.pid)
+                self.assertEqual(worker._pressure(self.root, request, reservation), 'host_memory_budget_exceeded')
+            finally:
+                target.stdin.close()
+
+    def test_host_critical_sigterm_keeps_the_previous_checkpoint_for_review(self):
+        self.queue()
+        code = '''
+import os, sys, time
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+cp = Checkpoint.from_environment()
+if cp.resume:
+    while True:
+        time.sleep(.01)
+while not cp.stopping:
+    time.sleep(.01)
+cp.exit_if_requested(lambda: cp.save_bytes(b'round', {'step': 1}))
+'''
+        self.submit(self.request(command=[sys.executable, '-c', code], max_runtime_seconds=None,
+                                 resume={'stop_protocol': 'checkpoint_exit_75', 'max_restarts': 2, 'grace_seconds': 5}))
+
+        def critical_after_start(_root, _job, reservation):
+            if reservation.record['pgid'] is not None:
+                return 'host_memory_critical'
+
+        with mock.patch.object(worker, '_pressure', side_effect=critical_after_start):
+            worker.run_job(self.root, 'job', poll_interval=.02)
+        job = self.root / '.gpubackfill/jobs/job'
+        state = worker._read(job / 'status.json')
+        self.assertEqual((state['status'], state['reason'], state['attempt']),
+                         ('needs_verification', 'checkpoint_stop_unverified', 2))
+        self.assertEqual((state['last_attempt']['reason'], state['last_attempt']['returncode']),
+                         ('host_memory_critical', -signal.SIGTERM))
+        self.assertEqual(checkpoint.validate_checkpoint(job / 'checkpoints', 'job', state['request_id'])['attempt'],
+                         'attempt-0001')
+        self.assertFalse((job / 'attempts/attempt-0003').exists())
+        with self.assertRaisesRegex(ValueError, 'eligible for settled resource recovery'):
+            worker.dispatch(dict(action='recover', root=str(self.root), job_id='job', request_id=state['request_id'],
+                                 attempt=2, recovery_confirmed=True))
 
     def test_reservation_headroom_and_external_default(self):
         self.queue()
@@ -282,6 +399,86 @@ class Contracts(unittest.TestCase):
         self.assertEqual(status['jobs'][0]['status'], 'failed')
         self.assertEqual(status['jobs'][0]['reason'], 'worker_spawn_failed')
 
+    def test_expired_never_started_submission_recovers_as_attempt_one(self):
+        self.queue()
+        monotonic = time.monotonic
+        with mock.patch.object(worker.time, 'monotonic', return_value=10):
+            self.submit(self.request(resume={'enabled': False}, max_runtime_seconds=None))
+        base = self.root / '.gpubackfill'
+        job = base / 'jobs/job'
+        original = (job / 'request.json').read_bytes()
+        control = dict(action='recover', root=str(self.root), job_id='job', attempt=0,
+                       request_id=worker._read(job / 'identity.json')['request_id'], recovery_confirmed=True)
+        with mock.patch.object(worker, '_boot_id', return_value='different-boot'):
+            with self.assertRaisesRegex(ValueError, 'current boot'):
+                worker.dispatch(control)
+        with mock.patch.object(worker.time, 'monotonic', side_effect=lambda: monotonic() + 200):
+            status = worker.dispatch(dict(action='status', root=str(self.root), job_id='job'))['jobs'][0]
+            self.assertEqual((status['status'], status['recorded_status'], status['attempt']),
+                             ('needs_verification', 'launching', 0))
+            with mock.patch.object(worker.subprocess, 'Popen') as launch:
+                accepted = worker.dispatch(control)
+                launch.assert_called_once()
+            self.assertEqual((accepted['attempt'], accepted['next_attempt']), (0, 1))
+            worker.run_job(self.root, 'job', poll_interval=.02, recovery_attempt=0)
+        final = worker._read(job / 'status.json')
+        self.assertEqual((final['status'], final['attempt']), ('completed', 1))
+        self.assertEqual((job / 'request.json').read_bytes(), original)
+        with mock.patch.object(worker.subprocess, 'Popen') as launch:
+            self.assertTrue(worker.dispatch(control)['duplicate'])
+            launch.assert_not_called()
+
+    def test_waiting_resume_with_settled_stop_preserves_the_next_attempt(self):
+        self.queue()
+        code = '''
+import os, sys, time
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+cp = Checkpoint.from_environment()
+if cp.resume:
+    assert cp.load_bytes() == (b'round', {'step': 1})
+    sys.exit(0)
+while not cp.stopping:
+    time.sleep(.01)
+cp.exit_if_requested(lambda: cp.save_bytes(b'round', {'step': 1}))
+'''
+        self.submit(self.request(command=[sys.executable, '-c', code], max_runtime_seconds=None,
+                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 10}))
+        job = self.root / '.gpubackfill/jobs/job'
+        sleep = time.sleep
+
+        def stop_then_wait(_root, _request, reservation):
+            if reservation.record['pgid'] is not None:
+                return 'host_memory_mib_headroom'
+
+        def exit_after_wait(seconds):
+            if worker._read(job / 'status.json')['status'] == 'waiting_resume':
+                os._exit(0)
+            sleep(seconds)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with mock.patch.object(worker, '_pressure', side_effect=stop_then_wait), \
+                        mock.patch.object(worker.time, 'sleep', side_effect=exit_after_wait):
+                    worker.run_job(self.root, 'job', poll_interval=.02)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitpid(pid, 0)[1], 0)
+        original = worker._read(job / 'status.json')
+        receipt_path = job / 'attempts/attempt-0001/receipt.json'
+        receipt = receipt_path.read_bytes()
+        control = dict(action='recover', root=str(self.root), job_id='job', attempt=1,
+                       request_id=original['request_id'], recovery_confirmed=True)
+        with mock.patch.object(worker.subprocess, 'Popen') as launch:
+            accepted = worker.dispatch(control)
+            launch.assert_called_once()
+        self.assertEqual(accepted['next_attempt'], 2)
+        worker.run_job(self.root, 'job', poll_interval=.02, recovery_attempt=1)
+        final = worker._read(job / 'status.json')
+        self.assertEqual((final['status'], final['attempt'], final['request_id']), ('completed', 2, original['request_id']))
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+
     def test_reaped_leader_with_detached_descendant_never_signals_old_group(self):
         self.queue()
         code = ("import subprocess,sys; from pathlib import Path; "
@@ -301,22 +498,277 @@ class Contracts(unittest.TestCase):
 
     def test_full_opaque_checkpoint_exit75_resumes_and_code_error_does_not(self):
         self.queue()
-        code = ("import os,sys; sys.path.insert(0,os.environ['GPU_BACKFILL_HELPER_DIR']); "
-                "from checkpoint import Checkpoint; cp=Checkpoint.from_environment(); "
-                "restored=cp.load_bytes(); "
-                "assert restored is None or restored==(b'complete',{'step':1}); "
-                "cp.save_bytes(b'complete',{'step':2 if restored else 1}); "
-                "sys.exit(0 if restored else 75)")
+        code = '''
+import os, sys, time
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+cp = Checkpoint.from_environment()
+if cp.resume:
+    assert cp.load_bytes() == (b'complete', {'step': 1})
+    cp.save_bytes(b'complete', {'step': 2})
+    sys.exit(0)
+while not cp.stopping:
+    time.sleep(.01)
+if len(sys.argv) > 1:
+    sys.exit(2)
+cp.exit_if_requested(lambda: cp.save_bytes(b'complete', {'step': 1}))
+'''
+
+        def inspect(_root, _request, reservation):
+            if reservation.record['pgid'] is not None and reservation.record['attempt'] == 'attempt-0001':
+                return 'host_memory_mib_headroom'
+
         self.submit(self.request(command=[sys.executable, '-c', code], max_runtime_seconds=None,
-                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 1}))
-        worker.run_job(self.root, 'job', poll_interval=0.01)
+                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 10}))
+        with mock.patch.object(worker, '_pressure', side_effect=inspect):
+            worker.run_job(self.root, 'job', poll_interval=.02)
         status = worker.dispatch(dict(action='status', root=str(self.root), job_id='job'))['jobs'][0]
         self.assertEqual((status['status'], status['attempt']), ('completed', 2))
-        self.submit(self.request(job_id='error', command=[sys.executable, '-c', code.replace('75)', '2)')],
+        self.submit(self.request(job_id='error', command=[sys.executable, '-c', code, 'fail'],
                                  max_runtime_seconds=None, resume={'enabled': True, 'max_restarts': 2}))
-        worker.run_job(self.root, 'error', poll_interval=0.01)
+        with mock.patch.object(worker, '_pressure', side_effect=inspect):
+            worker.run_job(self.root, 'error', poll_interval=.02)
         status = worker.dispatch(dict(action='status', root=str(self.root), job_id='error'))['jobs'][0]
         self.assertEqual((status['status'], status['attempt']), ('failed', 1))
+
+    def test_adaptive_peak_growth_waits_then_resumes_and_informs_matching_jobs(self):
+        self.queue()
+        signature = 'a' * 64
+        script = """
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+cp = Checkpoint.from_environment()
+for _ in range(400):
+    cp.exit_if_requested(lambda: cp.save_bytes(b'complete', {'step': 1}))
+    if cp.resume and Path('measured').is_file():
+        assert cp.load_bytes() == (b'complete', {'step': 1})
+        cp.save_bytes(b'done', {'step': 2})
+        sys.exit(0)
+    time.sleep(.01)
+sys.exit(2)
+"""
+        result = self.submit(self.request(command=[sys.executable, '-c', script], memory_mib=4096,
+                             resume={'enabled': True, 'max_restarts': 1}, max_runtime_seconds=None,
+                             memory_estimate={'workload_key': signature, 'observed_peak_mib': 1000}))
+        self.assertEqual(result['gpu_memory']['estimate_mib'], 1280)
+        pressure, acquire = worker._pressure, worker.acquire
+        job = self.root / '.gpubackfill/jobs/job'
+        budgets, waiting = {}, []
+
+        def inspect(root, request, reservation):
+            pid = reservation.record['pgid']
+            attempt = reservation.record['attempt']
+            budgets[attempt] = reservation.record['gpus'][0]['memory_mib']
+            if pid is None:
+                return pressure(root, request, reservation)
+            card = dict(gpu(), processes=[dict(pid=pid, used_mib=1800)])
+            with mock.patch.object(worker, 'snapshot', return_value=sample([card])):
+                reason = pressure(root, request, reservation)
+            if attempt == 'attempt-0002':
+                (self.root / 'measured').touch()
+            return reason
+
+        def admission(root, request, attempt, *args, **kwargs):
+            if attempt == 'attempt-0002' and len(waiting) < 2:
+                waiting.append(worker._read(job / 'status.json')['status'])
+                if len(waiting) == 1:
+                    with mock.patch.object(worker, 'snapshot', return_value=sample([gpu(free=3000)])):
+                        self.assertIsNone(acquire(root, request, attempt, *args, **kwargs))
+                    return None
+            return acquire(root, request, attempt, *args, **kwargs)
+
+        with mock.patch.object(worker, '_pressure', side_effect=inspect), mock.patch.object(worker, 'acquire', side_effect=admission):
+            worker.run_job(self.root, 'job', poll_interval=.02)
+        state = worker._read(job / 'status.json')
+        self.assertEqual((state['status'], state['attempt']), ('completed', 2))
+        self.assertEqual(waiting, ['waiting_resume', 'waiting_resume'])
+        self.assertEqual(budgets, {'attempt-0001': 1280, 'attempt-0002': 2304})
+        self.assertEqual(worker._read(job / 'request.json')['memory_mib'], 4096)
+        manifest = checkpoint.validate_checkpoint(job / 'checkpoints', 'job', state['request_id'])
+        self.assertEqual((manifest['attempt'], manifest['progress']['step']), ('attempt-0002', 2))
+        self.assertEqual(worker._read(job / 'attempts/attempt-0001/receipt.json')['reason'], worker.ESTIMATE_STOP)
+        self.assertEqual(state['gpu_memory']['observed_peak_mib'], 1800)
+        original = worker._read(job / 'request.json')
+        self.assertEqual(worker._historical_gpu_peak(worker._base(self.root),
+                                                    dict(original, inventory_id='f' * 64)), 0)
+        for label, profile, expected in [('same', signature, 2304), ('different', 'b' * 64, 4096)]:
+            later = self.submit(self.request(job_id=label, memory_mib=4096, resume={'enabled': True},
+                                memory_estimate={'workload_key': profile}))
+            self.assertEqual(later['gpu_memory']['estimate_mib'], expected)
+        with self.assertRaisesRegex(ValueError, 'observed GPU memory peak exceeds'):
+            self.submit(self.request(job_id='capped', memory_mib=1600, resume={'enabled': True},
+                                     memory_estimate={'workload_key': signature}))
+
+    def test_adaptive_growth_requires_this_attempt_checkpoint_and_respects_hard_cap(self):
+        self.queue()
+        script = """
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+if os.environ['GPU_BACKFILL_ATTEMPT'] != 'attempt-0001':
+    sys.exit(0)
+stop = Path(os.environ['GPU_BACKFILL_STOP_FILE'])
+for _ in range(400):
+    if stop.exists():
+        if sys.argv[1] == 'over-cap-during-save':
+            end = time.monotonic() + 3
+            while time.monotonic() < end and not Path('cap-sampled').exists():
+                time.sleep(.01)
+        if sys.argv[1] != 'missing':
+            Checkpoint.from_environment().save_bytes(b'complete', {'step': 1})
+        sys.exit(75)
+    time.sleep(.01)
+sys.exit(2)
+"""
+        pressure = worker._pressure
+        spawn = subprocess.Popen
+        monotonic = time.monotonic
+        for job_id, peak, restarts, reason in [('missing', 1800, 2, worker.ESTIMATE_STOP),
+                                               ('over-cap', 3200, 2, 'GPU_memory_budget_exceeded'),
+                                               ('over-cap-during-save', 1800, 2, 'GPU_memory_budget_exceeded'),
+                                               ('retries-exhausted', 1800, 0, worker.ESTIMATE_STOP),
+                                               ('runtime-exhausted', 1800, 2, worker.ESTIMATE_STOP)]:
+            with self.subTest(job=job_id):
+                limit = 30 if job_id == 'runtime-exhausted' else None
+                grace = 10
+                self.submit(self.request(job_id=job_id, command=[sys.executable, '-c', script, job_id],
+                                         memory_mib=3072, max_runtime_seconds=limit,
+                                         resume={'enabled': True, 'max_restarts': restarts, 'grace_seconds': grace},
+                                         memory_estimate={'workload_key': 'a' * 64, 'observed_peak_mib': 1000}))
+                job = self.root / '.gpubackfill/jobs' / job_id
+                attempt = job / 'attempts/attempt-0001'
+                targets = []
+
+                def launch(*args, **kwargs):
+                    child = spawn(*args, **kwargs)
+                    targets.append(child)
+                    return child
+
+                def settled_clock():
+                    settled = limit is not None and targets and targets[0].returncode is not None
+                    return monotonic() + (limit - grace - 4 if settled else 0)
+
+                def inspect(root, request, reservation):
+                    pid = reservation.record['pgid']
+                    if pid is None:
+                        return pressure(root, request, reservation)
+                    during_save = job_id == 'over-cap-during-save' and (attempt / 'STOP').is_file()
+                    card = dict(gpu(), processes=[dict(pid=pid, used_mib=3200 if during_save else peak)])
+                    with mock.patch.object(worker, 'snapshot', return_value=sample([card])):
+                        result = pressure(root, request, reservation)
+                    if during_save:
+                        (root / 'cap-sampled').touch()
+                    return result
+
+                with mock.patch.object(worker, '_pressure', side_effect=inspect), \
+                        mock.patch.object(worker.subprocess, 'Popen', side_effect=launch), \
+                        mock.patch.object(worker.time, 'monotonic', side_effect=settled_clock):
+                    worker.run_job(self.root, job_id, poll_interval=.02)
+                state = worker._read(job / 'status.json')
+                expected = ('needs_verification', 'checkpoint_stop_unverified') if job_id == 'missing' else ('failed', reason)
+                self.assertEqual((state['status'], state['reason'], state['attempt']), (*expected, 1))
+                self.assertFalse((job / 'attempts/attempt-0002').exists())
+                self.assertEqual((job / 'checkpoints/latest.json').is_file(), job_id != 'missing')
+                self.assertEqual(worker._read(attempt / 'STOP')['reason'], reason)
+                receipt = worker._read(attempt / 'receipt.json')
+                self.assertEqual((receipt['reason'], receipt['returncode']), (reason, 75))
+
+    def test_adaptive_estimation_rejects_mixed_hardware_or_an_uncapped_observation(self):
+        normal = self.queue()['queue']
+        estimate = {'workload_key': 'b' * 64, 'observed_peak_mib': 2100}
+        with self.assertRaisesRegex(ValueError, 'authorized cap'):
+            worker.validate_job(self.request(resume={'enabled': True}, memory_estimate=estimate), self.root, normal)
+        with self.assertRaisesRegex(ValueError, 'checkpoint job'):
+            worker.validate_job(self.request(memory_estimate=estimate), self.root, normal)
+        worker.snapshot.return_value = sample([gpu(), gpu('GPU-b', model='NVIDIA A100')])
+        mixed = dict(normal, inventory_id=worker._inventory(worker.snapshot.return_value['gpus']),
+                     gpu_uuids=['GPU-a', 'GPU-b'])
+        with self.assertRaisesRegex(ValueError, 'homogeneous'):
+            worker.validate_job(self.request(resume={'enabled': True}, memory_estimate=estimate), self.root, mixed)
+
+    def test_adaptive_cold_trial_supplies_a_peak_after_an_uninterrupted_exit(self):
+        self.queue()
+        estimate = {'workload_key': 'c' * 64}
+        script = """
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+stop = Path(os.environ['GPU_BACKFILL_STOP_FILE'])
+measured = Path('trial-measured')
+end = time.monotonic() + 10
+while time.monotonic() < end:
+    if stop.exists():
+        sys.exit(0)
+    if measured.exists():
+        Checkpoint.from_environment().save_bytes(b'complete', {'step': 1})
+        sys.exit(0)
+    time.sleep(.01)
+sys.exit(1)
+"""
+        pressure = worker._pressure
+        for label, peak in [('interrupted', 1600), ('trial', 1000)]:
+            submitted = self.submit(self.request(job_id=label, command=[sys.executable, '-c', script],
+                                    memory_mib=4096, max_runtime_seconds=60,
+                                    resume={'enabled': True, 'max_restarts': 0, 'grace_seconds': 10},
+                                    memory_estimate=estimate))
+            self.assertEqual((submitted['gpu_memory']['estimate_mib'], submitted['gpu_memory']['source']),
+                             (4096, 'authorized_cap'))
+
+            def inspect(root, request, reservation):
+                pid = reservation.record['pgid']
+                if pid is None:
+                    return pressure(root, request, reservation)
+                card = dict(gpu(), processes=[dict(pid=pid, used_mib=peak)])
+                telemetry = sample([card])
+                if label == 'interrupted':
+                    telemetry['host_memory_mib'] = 0
+                with mock.patch.object(worker, 'snapshot', return_value=telemetry):
+                    reason = pressure(root, request, reservation)
+                if label == 'trial':
+                    (root / 'trial-measured').touch()
+                return reason
+
+            with mock.patch.object(worker, '_pressure', side_effect=inspect):
+                worker.run_job(self.root, label, poll_interval=.02)
+            result = worker.dispatch(dict(action='status', root=str(self.root), job_id=label))['jobs'][0]
+            self.assertEqual((result['status'], result['gpu_memory']['observed_peak_mib']), ('completed', peak))
+            expected_reason = 'host_memory_critical' if label == 'interrupted' else None
+            self.assertEqual(result['last_attempt']['reason'], expected_reason)
+
+        observed = result['gpu_memory']['observed_peak_mib']
+        recorded = self.submit(self.request(job_id='formal', memory_mib=4096, resume={'enabled': True},
+                               memory_estimate=dict(estimate, observed_peak_mib=observed)))
+        reused = self.submit(self.request(job_id='matching', memory_mib=4096, resume={'enabled': True},
+                             memory_estimate=estimate))
+        self.assertEqual(recorded['gpu_memory']['estimate_mib'], 1280)
+        self.assertEqual((reused['gpu_memory']['basis_peak_mib'], reused['gpu_memory']['source']),
+                         (observed, 'matching_completed_jobs'))
+
+    def test_adaptive_unverified_target_exit_does_not_restart(self):
+        self.queue()
+        script = """
+import os, signal, sys
+sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
+from checkpoint import Checkpoint
+cp = Checkpoint.from_environment()
+if not cp.resume:
+    cp.save_bytes(b'complete', {'step': 1})
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+        self.submit(self.request(command=[sys.executable, '-c', script], memory_mib=4096, max_runtime_seconds=None,
+                                 resume={'enabled': True, 'max_restarts': 1},
+                                 memory_estimate={'workload_key': 'c' * 64}))
+        worker.run_job(self.root, 'job', poll_interval=.02)
+        job = self.root / '.gpubackfill/jobs/job'
+        state = worker._read(job / 'status.json')
+        self.assertEqual((state['status'], state['reason'], state['attempt'], state.get('returncode')),
+                         ('needs_verification', 'checkpoint_stop_unverified', 1, -signal.SIGKILL))
+        self.assertFalse((job / 'attempts/attempt-0002').exists())
+        self.assertIsNotNone(checkpoint.validate_checkpoint(job / 'checkpoints', 'job', state['request_id']))
 
     def test_changed_disk_releases_lease_and_preserves_exit_receipt(self):
         self.queue()
@@ -335,7 +787,7 @@ checkpoint.save_bytes(b'complete', {'step': 1})
 sys.exit(75)
 '''
         self.submit(self.request(job_id='changed-disk', command=[sys.executable, '-c', script], max_runtime_seconds=None,
-                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 2}))
+                                 resume={'enabled': True, 'max_restarts': 1, 'grace_seconds': 10}))
 
         def changed_disk(root, request, reservation):
             if reservation.record['pgid'] is not None:
@@ -504,7 +956,7 @@ sys.exit(1)
         status = worker.dispatch(dict(action='status', root=str(self.root), job_id='job'))
         self.assertEqual(status['jobs'][0]['status'], 'completed')
 
-    def settle_pressure(self, *, exceeded=False, max_restarts=0, inspection_stop=False):
+    def settle_pressure(self, *, exceeded=False, max_restarts=0, inspection_stop=False, adaptive=False):
         self.queue([gpu(total=24000.0)])
         script = '''
 import os
@@ -527,8 +979,9 @@ while time.monotonic() < deadline and not cp.stopping:
 cp.exit_if_requested(lambda: cp.save_bytes(b'opaque', {'step': 5}))
 sys.exit(17)
 '''
+        estimate = {'memory_estimate': {'workload_key': 'a' * 64, 'observed_peak_mib': 1000}} if adaptive else {}
         self.submit(self.request(command=[sys.executable, '-c', script], max_runtime_seconds=None,
-                                 resume={'enabled': True, 'max_restarts': max_restarts, 'grace_seconds': 3}))
+                                 resume={'enabled': True, 'max_restarts': max_restarts, 'grace_seconds': 3}, **estimate))
         pressure = worker._pressure
 
         def inspect(root, request, reservation):
@@ -683,7 +1136,7 @@ sys.exit(17)
     def test_recovery_bootstrap_deploys_only_for_a_new_valid_handoff(self):
         import bootstrap
 
-        job, state = self.settle_pressure()
+        job, state = self.settle_pressure(inspection_stop=True, adaptive=True)
         files = {name: (SOURCE / name).read_bytes().decode('utf-8') for name in bootstrap.FILES}
         earlier = {**files, 'worker.py': files['worker.py'] + '\n# Existing release fixture\n'}
         control = dict(action='recover', root=str(self.root), job_id='job', request_id=state['request_id'],
@@ -720,13 +1173,24 @@ sys.exit(17)
         self.assertIn('immutable queue changed', denied['error'])
         self.assertEqual(current.read_bytes(), before)
         worker._write(queue_path, queue)
+
+        status_path = job / 'status.json'
+        worker._write(status_path, dict(state, gpu_memory=dict(state['gpu_memory'], estimate_mib=1)))
+        denied = rpc(control)
+        self.assertIn('invalid adaptive GPU memory state', denied.get('error', ''), denied)
+        self.assertEqual(current.read_bytes(), before)
+        self.assertFalse((job / 'attempts/attempt-0001/recovery.json').exists())
+        worker._write(status_path, state)
+
         worker.dispatch(dict(action='queue_control', root=str(self.root), queue_id='queue', paused=True))
         accepted = rpc(control)
+        self.assertNotIn('error', accepted, accepted)
         self.assertFalse(accepted['duplicate'])
         try:
             running = wait_status('waiting_resume')
             release_id = bootstrap.identity(files)
             self.assertEqual(worker._read(current)['release_id'], release_id)
+            self.assertEqual(running['worker_release_id'], release_id)
             command = Path('/proc', str(running['worker_pid']), 'cmdline').read_bytes().split(b'\0')
             self.assertEqual(command[2].decode(), str(self.root / '.gpubackfill/releases' / release_id / 'worker.py'))
             repeated = rpc(control, earlier)

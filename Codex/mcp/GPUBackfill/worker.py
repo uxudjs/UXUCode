@@ -19,6 +19,8 @@ import checkpoint
 import disk
 
 MARGIN_MIB = 1024
+HOST_CRITICAL_MIB = 256
+HOST_CRITICAL_SECONDS = 15
 STARTUP_TIMEOUT_SECONDS = 60
 PRESSURE_INSPECTION_TIMEOUT_SECONDS = 120
 PRODUCT = {'product': 'GPUBackfill', 'state_version': 2}
@@ -27,8 +29,15 @@ STORAGE_CHANGED = {'disk_filesystem_changed', 'disk_write_directory_changed'}
 RECOVERABLE_STOPS = ('GPU_memory_headroom', 'resource_or_ledger_unavailable: admission gate busy during inspection')
 POOL_FIELD = 'gpu_memory_pool_mib_per_gpu'
 POOL_ENV = 'GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU'
+ESTIMATE_FIELD = 'memory_estimate'
+ESTIMATE_STOP = 'GPU_memory_estimate_exceeded'
+STOP_PROTOCOL = 'checkpoint_exit_75'
+RESUME_REQUIRED = f'Shared jobs require resume.stop_protocol="{STOP_PROTOCOL}". Use resume.enabled=false for an exclusive GPU.'
+CHECKPOINT_STOPS = (*RECOVERABLE_STOPS, ESTIMATE_STOP, 'host_memory_mib_headroom',
+                    'host_memory_critical', 'disk_free_mib_headroom')
+QUEUED_RECOVERY = 'target_never_started'
 JOB_FIELDS = {'job_id', 'command', 'cwd', 'memory_mib', 'max_runtime_seconds',
-              'resume', 'multi_gpu', 'host_memory_mib', 'disk', POOL_FIELD}
+              'resume', 'multi_gpu', 'host_memory_mib', 'disk', POOL_FIELD, ESTIMATE_FIELD}
 
 
 class _InspectionPending(ValueError):
@@ -230,7 +239,7 @@ def _paused(base, queue_id):
 def validate_job(job, root, queue):
     if not isinstance(job, dict) or set(job) - JOB_FIELDS:
         raise ValueError('unknown task fields')
-    required = {'job_id', 'command', 'cwd', 'memory_mib', 'max_runtime_seconds', 'disk'}
+    required = {'job_id', 'command', 'cwd', 'memory_mib', 'host_memory_mib', 'max_runtime_seconds', 'disk'}
     if not required.issubset(job):
         raise ValueError('missing task fields')
     result = dict(job)
@@ -245,16 +254,23 @@ def validate_job(job, root, queue):
     _number(job['memory_mib'], 1)
     if job['max_runtime_seconds'] is not None:
         _number(job['max_runtime_seconds'], 0.001)
-    result['host_memory_mib'] = _number(job.get('host_memory_mib', 1), 1)
-    result['disk_basis'] = disk.prepare(_path(root, directory=True), job['disk'])
-    resume = job.get('resume', {'enabled': False})
-    if not isinstance(resume, dict) or set(resume) - {'enabled', 'grace_seconds', 'max_restarts'} or type(resume.get('enabled')) is not bool:
-        raise ValueError('invalid resume declaration')
+    result['host_memory_mib'] = _number(job['host_memory_mib'], 1)
+    result['enforce_host_memory'] = True
+    resume = job.get('resume')
+    if not isinstance(resume, dict) or set(resume) - {'enabled', 'grace_seconds', 'max_restarts', 'stop_protocol'}:
+        raise ValueError(RESUME_REQUIRED)
+    enabled = resume.get('enabled', True)
+    if (type(enabled) is not bool or (enabled and resume.get('stop_protocol') != STOP_PROTOCOL)
+            or (not enabled and 'stop_protocol' in resume)):
+        raise ValueError(RESUME_REQUIRED)
     grace = _number(resume.get('grace_seconds', 60), 1)
-    retries = resume.get('max_restarts', 3 if resume['enabled'] else 0)
+    retries = resume.get('max_restarts', 3 if enabled else 0)
     if grace > 600 or type(retries) is not int or not 0 <= retries <= 10000:
         raise ValueError('invalid recovery budget')
-    result['resume'] = dict(enabled=resume['enabled'], grace_seconds=grace, max_restarts=retries)
+    result['resume'] = dict(enabled=enabled, grace_seconds=grace, max_restarts=retries)
+    if enabled:
+        result['resume']['stop_protocol'] = STOP_PROTOCOL
+    result['disk_basis'] = disk.prepare(_path(root, directory=True), job['disk'])
     result.update(queue_id=queue['queue_id'], gpu_uuids=queue['gpu_uuids'],
                   inventory_id=queue['inventory_id'], allow_external=queue['allow_external'])
     current = snapshot(root)
@@ -295,6 +311,19 @@ def validate_job(job, root, queue):
         if (not isinstance(pool, list) or len(pool) != len(budgets)
                 or any(type(amount) is not int or not 0 < amount <= budget for amount, budget in zip(pool, budgets))):
             raise ValueError('GPU memory pool requires one positive MiB value per GPU within its peak budget')
+    if ESTIMATE_FIELD in job:
+        estimate = job[ESTIMATE_FIELD]
+        if (not isinstance(estimate, dict) or set(estimate) - {'workload_key', 'observed_peak_mib'}
+                or not isinstance(estimate.get('workload_key'), str)
+                or not re.fullmatch(r'[a-f0-9]{64}', estimate['workload_key'])):
+            raise ValueError('GPU memory estimate requires a 64-character workload key')
+        if (not enabled or multi is not None or type(job['memory_mib']) is not int
+                or len({(g['name'], g['memory_total_mib']) for g in cards}) != 1):
+            raise ValueError('GPU memory estimate requires a homogeneous single-GPU checkpoint job and an integer cap')
+        if 'observed_peak_mib' in estimate:
+            peak = estimate['observed_peak_mib']
+            if type(peak) is not int or not 0 < peak <= job['memory_mib']:
+                raise ValueError('measured GPU memory peak must fit the authorized cap')
     return result
 
 
@@ -367,6 +396,32 @@ def _usage(card, reservations, allow_external, *, admission=True):
     return observed
 
 
+def _host_usage_mib(group):
+    """Sum proportional resident memory for the target process group."""
+    total_kib = 0
+    observed = False
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        pid = int(process.name)
+        try:
+            if os.getpgid(pid) != group:
+                continue
+            with (process / 'smaps_rollup').open(encoding='utf-8') as memory:
+                pss = next((line.split() for line in memory if line.startswith('Pss:')), None)
+            if os.getpgid(pid) != group:
+                raise _InspectionPending('host process group changed during inspection')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if pss is None or len(pss) != 3 or pss[2] != 'kB' or not pss[1].isdecimal():
+            raise ValueError('invalid proportional host memory telemetry')
+        total_kib += int(pss[1])
+        observed = True
+    if not observed:
+        raise _InspectionPending('host process group exited during inspection')
+    return total_kib / 1024
+
+
 class Reservation:
     def __init__(self, base, record, gpu_locks, slot_lock, write_directories):
         self.base, self.record = base, record
@@ -375,6 +430,9 @@ class Reservation:
         self.path = base / 'state/reservations' / (record['reservation_id'] + '.json')
         self.pending_disk = None
         self.write_directories = write_directories
+        self.gpu_peak_mib = 0
+        self.host_pressure_since = None
+        self.host_sample = None
 
     @property
     def fds(self):
@@ -403,8 +461,8 @@ class Reservation:
 def _capacities(request, sample, active, note_wait=None):
     if _inventory(sample['gpus']) != request['inventory_id']:
         raise ValueError('hardware inventory changed; select again')
-    if (_number(sample['host_memory_mib']) - sum(r['host_memory_mib'] for r in active)
-            < request['host_memory_mib']):
+    host_required = request['host_memory_mib'] + sum(r['host_memory_mib'] for r in active)
+    if _number(sample['host_memory_mib']) < max(HOST_CRITICAL_MIB, host_required):
         if note_wait is not None:
             note_wait('host_memory_mib_headroom')
         return []
@@ -504,8 +562,8 @@ def acquire(root, request, attempt, disk_state=None, *, note_wait=None):
         gate.close()
 
 
-def _inspection_active(base):
-    gate = _lock(base / 'locks/admission.lock', shared=True, existing=True)
+def _inspection_active(base, *, existing=True):
+    gate = _lock(base / 'locks/admission.lock', shared=True, existing=existing)
     if gate is None:
         raise _InspectionPending('admission gate busy during inspection')
     with gate:
@@ -532,11 +590,28 @@ def _pressure(root, request, reservation):
     if not any(r['reservation_id'] == reservation.record['reservation_id'] for r in active):
         return 'reservation_missing'
     reason = None
-    if _number(sample['host_memory_mib']) < sum(r['host_memory_mib'] for r in active):
-        reason = 'host_memory_mib_headroom'
-    elif _number(sample['disk_free_mib']) < sum(disk.total(r['disk']) for r in active):
+    group = reservation.record['pgid']
+    admitting = group is None
+    host_available = _number(sample['host_memory_mib'])
+    if admitting:
+        if host_available < max(HOST_CRITICAL_MIB, sum(r['host_memory_mib'] for r in active)):
+            reason = 'host_memory_mib_headroom'
+    else:
+        host_used = _host_usage_mib(group) if request.get('enforce_host_memory') else None
+        host_limit = reservation.record['host_memory_mib']
+        reservation.host_sample = dict(available_mib=host_available, used_mib=host_used, limit_mib=host_limit)
+        if host_used is not None and host_used > host_limit:
+            return 'host_memory_budget_exceeded'
+        if host_available >= HOST_CRITICAL_MIB:
+            reservation.host_pressure_since = None
+        else:
+            now = time.monotonic()
+            if reservation.host_pressure_since is None:
+                reservation.host_pressure_since = now
+            if host_available == 0 or now - reservation.host_pressure_since >= HOST_CRITICAL_SECONDS:
+                reason = 'host_memory_critical'
+    if reason is None and _number(sample['disk_free_mib']) < sum(disk.total(r['disk']) for r in active):
         reason = 'disk_free_mib_headroom'
-    admitting = reservation.record['pgid'] is None
     cards = {g['uuid']: g for g in sample['gpus']}
     for selected in reservation.record['gpus']:
         card = cards.get(selected['uuid'])
@@ -544,7 +619,10 @@ def _pressure(root, request, reservation):
             return 'GPU_missing'
         if not admitting:
             usage = _usage(card, [reservation.record], allow_external=True, admission=False)
-            if usage[reservation.record['reservation_id']] > selected['memory_mib']:
+            own_usage = usage[reservation.record['reservation_id']]
+            if ESTIMATE_FIELD in request:
+                reservation.gpu_peak_mib = max(reservation.gpu_peak_mib, math.ceil(own_usage))
+            if own_usage > selected['memory_mib']:
                 return 'GPU_memory_budget_exceeded'
             continue
         same = [r for r in active if any(g['uuid'] == card['uuid'] for g in r['gpus'])]
@@ -675,29 +753,121 @@ def _job_request(job, job_id):
     return request, request_id
 
 
+def _historical_gpu_peak(base, request):
+    workload = request[ESTIMATE_FIELD]['workload_key']
+    peak = 0
+    for job in (base / 'jobs').iterdir():
+        try:
+            state = _read(job / 'status.json')
+            if state['status'] != 'completed':
+                continue
+            memory = state.get('gpu_memory', {})
+            observed = memory.get('observed_peak_mib')
+            if memory.get('workload_key') != workload or type(observed) is not int or observed <= peak:
+                continue
+            prior, request_id = _job_request(job, job.name)
+            if (request_id != state.get('request_id') or prior.get(ESTIMATE_FIELD, {}).get('workload_key') != workload
+                    or prior['inventory_id'] != request['inventory_id'] or prior['gpu_uuids'] != request['gpu_uuids']
+                    or memory.get('limit_mib') != prior['memory_mib'] or observed > prior['memory_mib']):
+                continue
+            number = state.get('attempt')
+            if type(number) is not int or number < 1:
+                continue
+            attempt = job / 'attempts' / ('attempt-%04d' % number)
+            receipt = _read(attempt / 'receipt.json')
+            if (isinstance(receipt, dict) and set(receipt) == {'reason', 'returncode', 'runtime_seconds'}
+                    and type(receipt['returncode']) is int and receipt['returncode'] == 0
+                    and receipt['reason'] is None and not _path(attempt / 'STOP').exists()
+                    and state.get('last_attempt') == dict(receipt, attempt=number)):
+                peak = observed
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return peak
+
+
+def _estimated_gpu_mib(request, peak):
+    if not peak:
+        return request['memory_mib']
+    padded = max(peak * 1.25, peak + 256, max(request.get(POOL_FIELD, [0])) + 256)
+    return min(request['memory_mib'], math.ceil(padded / 256) * 256)
+
+
+def _queued_recovery_source(job, request, identity):
+    state = _read(job / 'status.json')
+    if (not isinstance(state, dict) or state.get('job_id') != identity['job_id']
+            or state.get('request_id', identity['request_id']) != identity['request_id']
+            or state.get('queue_id') != request['queue_id'] or state.get('launch_boot_id') != _boot_id()
+            or type(state.get('attempt', 0)) is not int or state.get('attempt', 0) != 0
+            or _number(state.get('runtime_seconds', 0)) != 0
+            or any(_path(job / entry).exists() for entry in ('attempts', 'checkpoints', 'CANCEL'))):
+        raise ValueError('cannot prove this submission never started a target on the current boot')
+    started_path = _path(job / 'STARTED')
+    started = _read(started_path) if started_path.exists() else None
+    if started is not None and (not isinstance(started, dict) or set(started) != {'pid'}
+                                or type(started['pid']) is not int or started['pid'] <= 0):
+        raise ValueError('invalid original job start receipt')
+    age = _number(time.monotonic() - _number(state.get('launch_monotonic_seconds')))
+    waiting = state.get('status') == 'waiting' and started and state.get('worker_pid') == started['pid']
+    launch_expired = state.get('status') == 'launching' and age >= STARTUP_TIMEOUT_SECONDS
+    launch_failure = None
+    if state.get('status') == 'failed' and state.get('reason') == 'worker_spawn_failed' and started is None:
+        launch_failure = _read(job / 'launch-receipt.json')
+        if (not isinstance(state.get('detail'), str)
+                or launch_failure != {'started': False, 'error': state['detail']}
+                or launch_failure['started'] is not False):
+            raise ValueError('invalid failed launch receipt')
+    elif not (waiting or launch_expired):
+        raise ValueError('submission is not eligible for queued recovery')
+    limit = request['max_runtime_seconds']
+    cfg = request['resume']
+    if limit is not None and cfg['enabled'] and cfg['grace_seconds'] + 5 >= limit:
+        raise ValueError('insufficient runtime budget for recovery')
+    digest = checkpoint.request_identity([state, started, launch_failure])
+    return state, None, dict(identity, evidence_id=digest, receipt_id=digest,
+                             reason=QUEUED_RECOVERY, runtime_seconds=0)
+
+
 def _recovery_source(job, request, identity):
     number = identity['attempt']
+    if number == 0:
+        return _queued_recovery_source(job, request, identity)
     attempt = _path(job / 'attempts' / ('attempt-%04d' % number), job, directory=True)
     state = _read(job / 'status.json')
     receipt = _read(attempt / 'receipt.json')
     stop = _read(attempt / 'STOP')
     cfg = request['resume']
+    waiting_to_resume = isinstance(state, dict) and state.get('status') == 'waiting_resume'
     if (not isinstance(state, dict) or not isinstance(receipt, dict)
             or set(receipt) != {'reason', 'returncode', 'runtime_seconds'}
             or type(receipt['returncode']) is not int or receipt['returncode'] != 75
-            or receipt['reason'] not in RECOVERABLE_STOPS or stop != {'reason': receipt['reason']}
+            or receipt['reason'] not in (CHECKPOINT_STOPS if waiting_to_resume else RECOVERABLE_STOPS)
+            or stop != {'reason': receipt['reason']}
             or any(state.get(key) != value for key, value in identity.items()) or type(state.get('attempt')) is not int
-            or state.get('status') != 'failed' or state.get('reason') != 'target_exit_75'
-            or state.get('queue_id') != request['queue_id'] or type(state.get('returncode')) is not int
-            or state['returncode'] != 75 or state.get('last_attempt') != dict(receipt, attempt=number)
+            or state.get('queue_id') != request['queue_id'] or state.get('last_attempt') != dict(receipt, attempt=number)
             or state.get('runtime_seconds') != receipt['runtime_seconds']
-            or not cfg['enabled'] or number <= cfg['max_restarts'] or _path(job / 'CANCEL').exists()
+            or not cfg['enabled'] or _path(job / 'CANCEL').exists()
             or _path(attempt.with_name('attempt-%04d' % (number + 1))).exists()):
+        raise ValueError('job is not eligible for settled resource recovery')
+    if waiting_to_resume:
+        if number > cfg['max_restarts']:
+            raise ValueError('automatic retry budget is exhausted')
+    elif (state.get('status') != 'failed' or state.get('reason') != 'target_exit_75'
+          or type(state.get('returncode')) is not int or state['returncode'] != 75 or number <= cfg['max_restarts']):
         raise ValueError('job is not eligible for settled resource recovery')
     runtime = _number(receipt['runtime_seconds'])
     limit = request['max_runtime_seconds']
     if limit is not None and runtime + cfg['grace_seconds'] + 5 >= limit:
         raise ValueError('insufficient runtime budget for recovery')
+    estimate = request.get(ESTIMATE_FIELD)
+    if estimate is not None:
+        memory = state.get('gpu_memory')
+        if (not isinstance(memory, dict) or memory.get('workload_key') != estimate['workload_key']
+                or memory.get('limit_mib') != request['memory_mib']
+                or type(memory.get('estimate_mib')) is not int
+                or not estimate['estimate_mib'] <= memory['estimate_mib'] <= request['memory_mib']
+                or type(memory.get('observed_peak_mib')) is not int
+                or not 0 <= memory['observed_peak_mib'] <= request['memory_mib']):
+            raise ValueError('invalid adaptive GPU memory state')
     started = _read(job / 'STARTED')
     if (not isinstance(started, dict) or set(started) != {'pid'}
             or type(started['pid']) is not int or started['pid'] <= 0):
@@ -724,17 +894,27 @@ def _recovery_source(job, request, identity):
     return state, disk_state, proof
 
 
+def _recovery_file(job, number):
+    path = job / 'queued-recovery.json' if number == 0 else job / 'attempts' / ('attempt-%04d' % number) / 'recovery.json'
+    return _path(path, job)
+
+
 def _read_recovery(path, identity):
     try:
         value = _read(path)
     except FileNotFoundError:
         return None
-    hashes = {'evidence_id', 'receipt_id', 'checkpoint_id', 'checkpoint_sha256'}
-    if (not isinstance(value, dict) or set(value) != set(identity) | hashes | {'reason', 'runtime_seconds', 'worker_pid'}
+    hashes = {'evidence_id', 'receipt_id'}
+    checkpoint_fields = {'checkpoint_id', 'checkpoint_sha256'}
+    queued = identity['attempt'] == 0
+    if (not isinstance(value, dict)
+            or set(value) != set(identity) | hashes | checkpoint_fields | {'reason', 'runtime_seconds', 'worker_pid'}
             or any(value.get(key) != item for key, item in identity.items())
             or type(value['attempt']) is not int
-            or any(not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key]) for key in hashes)
-            or value['reason'] not in RECOVERABLE_STOPS
+            or any(not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key])
+                   for key in (hashes if queued else hashes | checkpoint_fields))
+            or (queued and any(value[key] is not None for key in checkpoint_fields))
+            or value['reason'] not in ((QUEUED_RECOVERY,) if queued else CHECKPOINT_STOPS)
             or (value['worker_pid'] is not None and (type(value['worker_pid']) is not int or value['worker_pid'] <= 0))):
         raise ValueError('invalid recovery authorization receipt')
     _number(value['runtime_seconds'])
@@ -751,15 +931,15 @@ def _recovery_result(approval, duplicate):
 def _recover(root, base, control, release_dir, prepare_release):
     if (set(control) != {'action', 'root', 'job_id', 'request_id', 'attempt', 'recovery_confirmed'}
             or control['recovery_confirmed'] is not True or type(control['attempt']) is not int
-            or not 1 <= control['attempt'] < 2 ** 53):
-        raise ValueError('explicit recovery confirmation and settled attempt are required')
+            or not 0 <= control['attempt'] < 2 ** 53):
+        raise ValueError('explicit recovery confirmation and the original attempt number are required')
     job_id, number = _id(control['job_id']), control['attempt']
     job = _path(base / 'jobs' / job_id, root, directory=True)
     request, request_id = _job_request(job, job_id)
     if control['request_id'] != request_id:
         raise ValueError('recovery request identity changed')
     identity = dict(job_id=job_id, request_id=request_id, attempt=number)
-    path = _path(job / 'attempts' / ('attempt-%04d' % number) / 'recovery.json', job)
+    path = _recovery_file(job, number)
     existing = _read_recovery(path, identity)
     if existing is not None and existing['worker_pid'] is not None:
         return _recovery_result(existing, duplicate=True)
@@ -775,13 +955,13 @@ def _recover(root, base, control, release_dir, prepare_release):
             return _recovery_result(existing, duplicate=True)
         _check_queue(base, request)
         _, _, proof = _recovery_source(job, request, identity)
-        if any(item['job_id'] == job_id for item in _inspection_active(base)):
+        if any(item['job_id'] == job_id for item in _inspection_active(base, existing=number != 0)):
             raise ValueError('job still has an active reservation lease')
-        manifest = checkpoint.validate_checkpoint(job / 'checkpoints', job_id, request_id)
-        if not manifest or manifest['attempt'] != path.parent.name:
+        manifest = checkpoint.validate_checkpoint(job / 'checkpoints', job_id, request_id) if number else None
+        if number and (not manifest or manifest['attempt'] != path.parent.name):
             raise ValueError('recovery requires a complete checkpoint from the settled attempt')
-        approval = dict(proof, checkpoint_id=checkpoint.request_identity(manifest),
-                        checkpoint_sha256=manifest['sha256'], worker_pid=None)
+        approval = dict(proof, checkpoint_id=checkpoint.request_identity(manifest) if manifest else None,
+                        checkpoint_sha256=manifest['sha256'] if manifest else None, worker_pid=None)
         if existing is not None and approval != existing:
             raise ValueError('recovery evidence changed since authorization')
         if prepare_release is not None:
@@ -824,27 +1004,42 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
     try:
         request, request_id = _job_request(job, job_id)
         cfg = request['resume']
+        limit = request['max_runtime_seconds']
         cp_dir = job / 'checkpoints'
         state = dict(job_id=job_id, queue_id=request['queue_id'], status='waiting', worker_pid=os.getpid(),
                      attempt=0, runtime_seconds=0, request_id=request_id)
+        initial = _read(job / 'status.json')
+        for key in ('launch_boot_id', 'launch_monotonic_seconds'):
+            if key in initial:
+                state[key] = initial[key]
+        estimate = request.get(ESTIMATE_FIELD)
+        if estimate is not None:
+            state['gpu_memory'] = dict(estimate, limit_mib=request['memory_mib'], observed_peak_mib=0)
         if recovery_attempt is not None:
             identity = dict(job_id=job_id, request_id=request_id, attempt=recovery_attempt)
-            path = job / 'attempts' / ('attempt-%04d' % recovery_attempt) / 'recovery.json'
+            path = _recovery_file(job, recovery_attempt)
             approval = _read_recovery(path, identity)
             prior, disk_demand, proof = _recovery_source(job, request, identity)
+            checkpoint_id = checkpoint.request_identity(_read(cp_dir / 'latest.json')) if recovery_attempt else None
             if (approval is None or approval['worker_pid'] is not None
                     or any(approval[key] != value for key, value in proof.items())
-                    or approval['checkpoint_id'] != checkpoint.request_identity(_read(cp_dir / 'latest.json'))):
+                    or approval['checkpoint_id'] != checkpoint_id):
                 raise ValueError('recovery authorization no longer matches the settled attempt')
             runtime, attempts = proof['runtime_seconds'], recovery_attempt
-            state = dict(prior, worker_pid=os.getpid())
-            for key in ('target_pid', 'gpu_uuids', 'returncode'):
-                state.pop(key, None)
-            waiting = 'waiting_resume'
+            if recovery_attempt:
+                state = dict(prior, worker_pid=os.getpid())
+                for key in ('target_pid', 'gpu_uuids', 'returncode', 'worker_release_id'):
+                    state.pop(key, None)
+                waiting = 'waiting_resume'
+        release = Path(__file__).resolve().parent
+        if release.parent == base / 'releases' and re.fullmatch(r'[0-9a-f]{64}', release.name):
+            state['worker_release_id'] = release.name
     except BaseException:
         task.close()
         monitor.close()
         raise
+
+    memory = state.get('gpu_memory') if estimate is not None else None
 
     def update(status, reason=None, **details):
         state.pop('detail', None)
@@ -861,9 +1056,9 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
         return bool(stopped or (job / 'CANCEL').exists())
 
     try:
-        if approval is None:
+        if approval is None or (recovery_attempt == 0 and not _path(job / 'STARTED').exists()):
             _write(job / 'STARTED', dict(pid=os.getpid()), exclusive=True)
-        else:
+        if approval is not None:
             _write(path, dict(approval, worker_pid=os.getpid()))
             update(waiting, 'recovery_authorized')
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -879,8 +1074,9 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                 continue
             name = 'attempt-%04d' % (attempts + 1)
             wait_reasons = []
+            allocation = dict(request, memory_mib=memory['estimate_mib']) if memory is not None else request
             try:
-                reservation = acquire(root, request, name, disk_demand, note_wait=wait_reasons.append)
+                reservation = acquire(root, allocation, name, disk_demand, note_wait=wait_reasons.append)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 update(waiting, 'resource_or_ledger_unavailable', detail=str(error))
                 time.sleep(poll_interval)
@@ -896,10 +1092,12 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
             manifest = checkpoint.validate_checkpoint(cp_dir, job_id, request_id) if cfg['enabled'] else None
             if attempts and not manifest:
                 raise ValueError('resume requires a valid committed checkpoint')
-            if approval is not None and checkpoint.request_identity(manifest) != approval['checkpoint_id']:
-                raise ValueError('authorized recovery checkpoint changed before launch')
+            if approval is not None:
+                checkpoint_id = checkpoint.request_identity(manifest) if manifest else None
+                if checkpoint_id != approval['checkpoint_id']:
+                    raise ValueError('authorized recovery checkpoint changed before launch')
             try:
-                launch_pressure = _pressure(root, request, reservation)
+                launch_pressure = _pressure(root, allocation, reservation)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 launch_pressure = 'resource_or_ledger_unavailable: ' + str(error)
             if launch_pressure:
@@ -944,10 +1142,10 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
             while child.poll() is None:
                 now = time.monotonic()
                 elapsed = runtime + now - start
-                limit = request['max_runtime_seconds']
                 if cancelled():
                     reason = 'cancelled'
-                elif limit is not None and elapsed >= max(0, limit - (cfg['grace_seconds'] + 5 if cfg['enabled'] else 0)):
+                elif (reason not in ('GPU_memory_budget_exceeded', 'host_memory_budget_exceeded') and limit is not None
+                      and elapsed >= max(0, limit - (cfg['grace_seconds'] + 5 if cfg['enabled'] else 0))):
                     reason = 'runtime_budget'
                 if reason is None:
                     try:
@@ -959,18 +1157,31 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                             update('running')
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
                         reason = 'disk_update_unavailable: ' + str(error)
-                if reason is None and now >= next_sample:
+                if reason in (None, ESTIMATE_STOP) and now >= next_sample:
+                    sampled_reason = None
                     try:
-                        reason = _pressure(root, request, reservation)
+                        sampled_reason = _pressure(root, allocation, reservation)
+                        if (sampled_reason == 'GPU_memory_budget_exceeded' and memory is not None
+                                and memory['estimate_mib'] < reservation.gpu_peak_mib <= request['memory_mib']):
+                            sampled_reason = ESTIMATE_STOP
                     except _InspectionPending as error:
+                        reservation.host_pressure_since = None
                         if inspection_pending_since is None:
                             inspection_pending_since = now
                         if time.monotonic() - inspection_pending_since >= PRESSURE_INSPECTION_TIMEOUT_SECONDS:
-                            reason = 'resource_or_ledger_unavailable: ' + str(error)
+                            sampled_reason = 'resource_or_ledger_unavailable: ' + str(error)
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        reason = 'resource_or_ledger_unavailable: ' + str(error)
+                        sampled_reason = 'resource_or_ledger_unavailable: ' + str(error)
                     else:
                         inspection_pending_since = None
+                    if reservation.host_sample is not None:
+                        state['last_host_sample'] = reservation.host_sample
+                    if reason is None:
+                        reason = sampled_reason
+                    elif sampled_reason in ('GPU_memory_budget_exceeded', 'host_memory_budget_exceeded'):
+                        reason = sampled_reason
+                        _write(stop_file, dict(reason=reason))
+                        update('stopping', reason)
                     next_sample = now + poll_interval
                 if reason and stop_at is None:
                     _write(stop_file, dict(reason=reason), exclusive=not stop_file.exists())
@@ -985,6 +1196,8 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
                 time.sleep(min(poll_interval, 0.2))
             code = child.wait()
             runtime += time.monotonic() - start
+            if memory is not None:
+                memory['observed_peak_mib'] = max(memory['observed_peak_mib'], reservation.gpu_peak_mib)
             disk_demand = reservation.pending_disk or reservation.record['disk']
             reservation.close()
             released = reservation.released()
@@ -1000,24 +1213,38 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
             if cancelled() or reason == 'cancelled':
                 update('cancelled', 'cancelled')
                 return
-            if reason in ('runtime_budget', 'GPU_memory_budget_exceeded'):
+            if reason in ('runtime_budget', 'GPU_memory_budget_exceeded', 'host_memory_budget_exceeded'):
                 update('failed', reason, returncode=code)
                 return
             if reason in STORAGE_CHANGED:
                 update('needs_verification', reason)
                 return
+            if cfg['enabled'] and reason is not None and reason not in CHECKPOINT_STOPS:
+                update('needs_verification', reason, returncode=code)
+                return
             if code == 0:
                 update('completed')
                 return
             manifest = checkpoint.validate_checkpoint(cp_dir, job_id, request_id) if cfg['enabled'] else None
-            retry = (cfg['enabled'] and manifest and attempts <= cfg['max_restarts']
-                     and (request['max_runtime_seconds'] is None or runtime < request['max_runtime_seconds'])
-                     and (code == -signal.SIGKILL or (code == 75 and manifest['attempt'] == name)
-                          or (reason and code in (-signal.SIGTERM, -signal.SIGINT))))
+            retry_exit = code == 75 and manifest is not None and manifest['attempt'] == name
+            if cfg['enabled'] and (code < 0 or (code == 75 and (not retry_exit or stop_at is None
+                                                               or _read(stop_file) != {'reason': reason}))):
+                update('needs_verification', 'checkpoint_stop_unverified', returncode=code)
+                return
+            retry_margin = cfg['grace_seconds'] + 5
+            retry = (cfg['enabled'] and manifest and retry_exit and attempts <= cfg['max_restarts']
+                     and (limit is None or runtime + retry_margin < limit))
+            if reason == ESTIMATE_STOP:
+                if not retry:
+                    update('failed', ESTIMATE_STOP, returncode=code)
+                    return
+                memory.update(estimate_mib=_estimated_gpu_mib(request, memory['observed_peak_mib']),
+                              basis_peak_mib=memory['observed_peak_mib'], source='attempt_observation')
             if not retry:
                 update('failed', 'target_exit_%s' % code, returncode=code)
                 return
-            update('waiting_resume', reason)
+            waiting = 'waiting_resume'
+            update(waiting, reason)
             time.sleep(poll_interval)
     except BaseException as error:
         if child is not None and child.poll() is None:
@@ -1041,7 +1268,7 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
     if action == 'probe':
         cards = snapshot(root)['gpus']
         return dict(gpus=cards, inventory_id=_inventory(cards))
-    base = _base(root, create=action in ('create_queue', 'submit'))
+    base = _base(root, create=action == 'create_queue')
     if action == 'create_queue':
         if request.get('selection_confirmed') is not True:
             raise ValueError('explicit user GPU selection confirmation is required')
@@ -1059,22 +1286,43 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
     if action == 'submit':
         queue = _queue(base, request['queue_id'])
         job = validate_job(request['job'], root, queue)
+        directory = _path(base / 'jobs' / job['job_id'], root)
+        if directory.exists():
+            raise FileExistsError('job ID already exists. Inspect it with gpu_status.')
+        if ESTIMATE_FIELD in job:
+            estimate = job[ESTIMATE_FIELD]
+            declared = estimate.get('observed_peak_mib', 0)
+            history = _historical_gpu_peak(base, job)
+            peak = max(declared, history)
+            if peak > job['memory_mib']:
+                raise ValueError('observed GPU memory peak exceeds the authorized cap')
+            source = 'authorized_cap'
+            if history and history >= declared:
+                source = 'matching_completed_jobs'
+            elif declared:
+                source = 'declared_observation'
+            job[ESTIMATE_FIELD] = dict(estimate, estimate_mib=_estimated_gpu_mib(job, peak),
+                                       basis_peak_mib=peak or None, source=source)
+        if prepare_release is not None:
+            release_dir = prepare_release()
         release = _path(release_dir or Path(__file__).resolve().parent, directory=True)
         source = _path(release / 'worker.py')
         if not source.is_file():
             raise ValueError('missing pinned worker release')
         launch_boot_id = _boot_id()
         launch_monotonic_seconds = time.monotonic()
-        directory = _path(base / 'jobs' / job['job_id'], root)
         directory.mkdir(exist_ok=False)
+        request_id = checkpoint.request_identity(job)
         _write(directory / 'request.json', job, exclusive=True)
-        _write(directory / 'identity.json', dict(request_id=checkpoint.request_identity(job)), exclusive=True)
+        _write(directory / 'identity.json', dict(request_id=request_id), exclusive=True)
         with (directory / 'task.lock').open('xb'):
             pass
         with (directory / 'worker.lock').open('xb'):
             pass
-        initial = dict(job_id=job['job_id'], queue_id=queue['queue_id'], status='launching',
-                       launch_boot_id=launch_boot_id, launch_monotonic_seconds=launch_monotonic_seconds)
+        initial = dict(job_id=job['job_id'], queue_id=queue['queue_id'], status='launching', attempt=0,
+                       request_id=request_id, launch_boot_id=launch_boot_id, launch_monotonic_seconds=launch_monotonic_seconds)
+        if ESTIMATE_FIELD in job:
+            initial['gpu_memory'] = dict(job[ESTIMATE_FIELD], limit_mib=job['memory_mib'], observed_peak_mib=0)
         _write(directory / 'status.json', initial, exclusive=True)
         try:
             with (directory / 'worker.log').open('xb') as log:
@@ -1086,7 +1334,10 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
             _write(directory / 'launch-receipt.json', dict(started=False, error=str(error)), exclusive=True)
             raise
         _write(directory / 'launch-receipt.json', dict(started=True, worker_pid=child.pid), exclusive=True)
-        return dict(job_id=job['job_id'], status='queued', worker_pid=child.pid)
+        result = dict(job_id=job['job_id'], status='queued', worker_pid=child.pid)
+        if ESTIMATE_FIELD in job:
+            result['gpu_memory'] = initial['gpu_memory']
+        return result
     if action == 'recover':
         return _recover(root, base, request, release_dir, prepare_release)
     if action == 'status':
@@ -1131,7 +1382,8 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
                             raise ValueError('invalid launch boot identity')
                         launch_time = _number(value['launch_monotonic_seconds'])
                         if boot != _boot_id():
-                            value = dict(value, status='needs_verification', reason='host_boot_changed_before_worker_start')
+                            value = dict(value, recorded_status=value['status'], status='needs_verification',
+                                         reason='host_boot_changed_before_worker_start')
                         elif _number(time.monotonic() - launch_time) < STARTUP_TIMEOUT_SECONDS:
                             value = dict(value, status='launching', reason='worker_start_not_acknowledged')
                         else:
@@ -1140,11 +1392,13 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
                                 try:
                                     value = _read(directory / 'status.json')
                                     if value['status'] not in TERMINAL:
-                                        value = dict(value, status='needs_verification', reason='worker_start_timeout')
+                                        value = dict(value, recorded_status=value['status'], status='needs_verification',
+                                                     reason='worker_start_timeout')
                                 finally:
                                     lease.close()
                     except (KeyError, OSError, TypeError, ValueError):
-                        value = dict(value, status='needs_verification', reason='invalid_launch_identity_or_time')
+                        value = dict(value, recorded_status=value['status'], status='needs_verification',
+                                     reason='invalid_launch_identity_or_time')
                 else:
                     lease = _lock(directory / 'worker.lock', shared=True, existing=True)
                     if lease is not None:
@@ -1152,7 +1406,8 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
                             # Completion can publish between our first read and the probe.
                             value = _read(directory / 'status.json')
                             if value['status'] not in TERMINAL:
-                                value = dict(value, status='needs_verification', reason='worker_or_host_stopped')
+                                value = dict(value, recorded_status=value['status'], status='needs_verification',
+                                             reason='worker_or_host_stopped')
                         finally:
                             lease.close()
             live = next((r for r in active if r['job_id'] == directory.name), None)
