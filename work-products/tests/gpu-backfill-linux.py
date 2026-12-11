@@ -107,6 +107,39 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.queue(gpu_uuids=['GPU-unknown'], queue_id='other')
 
+    def test_plan_fills_both_gpus_with_the_larger_parallel_group(self):
+        self.queue([gpu(free=10000), gpu('GPU-b', free=4200)])
+        jobs = [dict(job=self.request(job_id=name, memory_mib=memory, max_runtime_seconds=None,
+                                      resume={'enabled': True}), depends_on=after)
+                for name, memory, after in [('large', 8000, []), ('small', 3000, []), ('medium-a', 4300, []),
+                                           ('medium-b', 4300, []), ('dependent', 1024, ['medium-a'])]]
+        base = self.root / '.gpubackfill'
+        before = sorted(base.rglob('*'))
+        answer = worker.dispatch(dict(action='plan', root=str(self.root), queue_id='queue', jobs=jobs))
+        placements = {item['job_id']: item['gpus'] for item in answer['ready']}
+        self.assertEqual(placements, {'small': [{'uuid': 'GPU-b', 'memory_mib': 3000}],
+                                      'medium-a': [{'uuid': 'GPU-a', 'memory_mib': 4300}],
+                                      'medium-b': [{'uuid': 'GPU-a', 'memory_mib': 4300}]})
+        reasons = {item['job_id']: item['reason'] for item in answer['waiting']}
+        self.assertEqual(reasons, {'dependent': 'dependencies_pending', 'large': 'GPU_memory_headroom'})
+        self.assertEqual(sorted(base.rglob('*')), before)
+
+    def test_plan_checks_completed_dependencies_and_conflicting_write_paths(self):
+        self.queue()
+        self.submit(self.request(job_id='prerequisite'))
+        worker.run_job(self.root, 'prerequisite', poll_interval=.02)
+        one = self.request(job_id='a', resume={'enabled': True}, max_runtime_seconds=None)
+        two = self.request(job_id='b', resume={'enabled': True}, disk=one['disk'], max_runtime_seconds=None)
+        jobs = [dict(job=one, depends_on=['prerequisite']), dict(job=two, depends_on=[])]
+        request = dict(action='plan', root=str(self.root), queue_id='queue', jobs=jobs)
+        view = worker.dispatch(request)
+        self.assertEqual([item['job_id'] for item in view['ready']], ['a'])
+        self.assertEqual(view['waiting'], [{'job_id': 'b', 'reason': 'disk_write_path_reserved'}])
+        jobs[0]['depends_on'] = ['b']
+        jobs[1]['depends_on'] = ['a']
+        with self.assertRaisesRegex(ValueError, 'dependency cycle'):
+            worker.dispatch(request)
+
     def test_submit_rejects_unverified_resume_before_creating_a_job(self):
         self.queue()
         base = self.root / '.gpubackfill'
@@ -218,6 +251,93 @@ class Contracts(unittest.TestCase):
                         lease.close()
                 first.stdin.close()
                 second.stdin.close()
+
+    def test_host_admission_credits_only_verified_resident_anonymous_memory(self):
+        queue = self.queue()['queue']
+        shared = {'stop_protocol': 'checkpoint_exit_75'}
+        existing = worker.validate_job(self.request(host_memory_mib=768, resume=shared), self.root, queue)
+        pending = worker.validate_job(self.request(job_id='waiting', host_memory_mib=512, resume=shared), self.root, queue)
+        resident = worker.acquire(self.root, existing, 'attempt-0001')
+        self.addCleanup(resident.close)
+        script = ('import sys; block=bytearray(64*1024*1024); block[::4096]=b"x"*16384; '
+                  'print("ready", flush=True); sys.stdin.read()')
+        with subprocess.Popen([sys.executable, '-c', script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              start_new_session=True, pass_fds=resident.fds) as target:
+            try:
+                self.assertEqual(target.stdout.readline(), b'ready\n')
+                resident.set_process(target.pid)
+                available = 1230
+
+                def observe(_root):
+                    return dict(sample(), host_memory_mib=available, host_observed_at=time.monotonic())
+
+                def admit():
+                    return worker.acquire(self.root, pending, 'attempt-0001')
+
+                with mock.patch.object(worker, 'snapshot', side_effect=observe), \
+                        mock.patch.object(worker, '_host_available_mib', side_effect=lambda: available, create=True):
+                    admitted = admit()
+                    self.assertIsNotNone(admitted)
+                    try:
+                        self.assertIsNone(worker._pressure(self.root, pending, admitted))
+                        self.assertGreaterEqual(admitted.host_sample['resident_credit_mib'], 64)
+                        self.assertEqual(admitted.record['host_memory_mib'], 512)
+                    finally:
+                        admitted.close()
+                    available = 900
+                    self.assertIsNone(admit())
+                    available = 1230
+                    with mock.patch.object(worker, '_leader_anon_mib', side_effect=PermissionError('unreadable')):
+                        self.assertIsNone(admit())
+                    sidecar = resident.path.with_suffix('.host-identity')
+                    proof = worker._read(sidecar)
+                    worker._write(sidecar, dict(proof, start_ticks=proof['start_ticks'] + 1))
+                    self.assertIsNone(admit())
+                    sidecar.unlink()
+                    self.assertIsNone(admit())
+            finally:
+                target.stdin.close()
+
+    def test_status_separates_capacity_waits_lock_contention_and_target_exit(self):
+        self.queue()
+        self.submit()
+        base = self.root / '.gpubackfill'
+        worker.snapshot.return_value = dict(sample(), host_memory_mib=64)
+        control = dict(action='status', root=str(self.root), job_id='job')
+        real_sleep = time.sleep
+        recorded = []
+        gate = None
+
+        def check_wait(seconds):
+            nonlocal gate
+            state = worker.dispatch(control)['jobs'][0]
+            if state['status'] == 'waiting' and len(recorded) < 3:
+                recorded.append(state)
+                if len(recorded) == 1:
+                    worker.snapshot.return_value = sample([gpu(free=3000)])
+                elif len(recorded) == 2:
+                    gate = worker._lock(base / 'locks/admission.lock', existing=True)
+                else:
+                    gate.close()
+                    worker.snapshot.return_value = sample()
+            real_sleep(seconds)
+
+        try:
+            with mock.patch.object(worker.time, 'sleep', side_effect=check_wait):
+                worker.run_job(self.root, 'job', poll_interval=.02)
+        finally:
+            if gate is not None:
+                gate.close()
+        self.assertEqual([state['reason'] for state in recorded],
+                         ['host_memory_mib_headroom', 'GPU_memory_headroom', 'admission_gate_busy'])
+        self.assertEqual(recorded[0]['last_admission_sample']['host_memory']['available_mib'], 64)
+        self.assertEqual(recorded[0]['last_admission_sample']['gpus'][0]['memory_free_mib'], 20000)
+        prior = recorded[1]['last_admission_sample']
+        self.assertEqual(prior, recorded[2]['last_admission_sample'])
+        self.assertEqual(prior['reason'], 'GPU_memory_headroom')
+        self.assertGreater(prior['sampled_at'], 0)
+        final = worker.dispatch(control)['jobs'][0]
+        self.assertEqual((final['status'], final['last_attempt']['returncode']), ('completed', 0))
 
     def test_host_memory_budget_uses_the_live_process_group(self):
         queue = self.queue()['queue']
@@ -428,8 +548,8 @@ cp.exit_if_requested(lambda: cp.save_bytes(b'round', {'step': 1}))
             self.assertTrue(worker.dispatch(control)['duplicate'])
             launch.assert_not_called()
 
-    def test_waiting_resume_with_settled_stop_preserves_the_next_attempt(self):
-        self.queue()
+    def park_settled_job(self):
+        self.queue([gpu(total=24000.0)])
         code = '''
 import os, sys, time
 sys.path.insert(0, os.environ['GPU_BACKFILL_HELPER_DIR'])
@@ -453,6 +573,8 @@ cp.exit_if_requested(lambda: cp.save_bytes(b'round', {'step': 1}))
 
         def exit_after_wait(seconds):
             if worker._read(job / 'status.json')['status'] == 'waiting_resume':
+                status = worker.dispatch(dict(action='status', root=str(self.root), job_id='job'))['jobs'][0]
+                self.assertEqual((status['status'], status['last_attempt']['returncode']), ('waiting_resume', 75))
                 os._exit(0)
             sleep(seconds)
 
@@ -465,6 +587,10 @@ cp.exit_if_requested(lambda: cp.save_bytes(b'round', {'step': 1}))
             finally:
                 os._exit(1)
         self.assertEqual(os.waitpid(pid, 0)[1], 0)
+        return job
+
+    def test_waiting_resume_with_settled_stop_preserves_the_next_attempt(self):
+        job = self.park_settled_job()
         original = worker._read(job / 'status.json')
         receipt_path = job / 'attempts/attempt-0001/receipt.json'
         receipt = receipt_path.read_bytes()
@@ -478,6 +604,115 @@ cp.exit_if_requested(lambda: cp.save_bytes(b'round', {'step': 1}))
         final = worker._read(job / 'status.json')
         self.assertEqual((final['status'], final['attempt'], final['request_id']), ('completed', 2, original['request_id']))
         self.assertEqual(receipt_path.read_bytes(), receipt)
+
+    def test_upgrade_rechecks_admission_after_an_exclusive_writer_releases(self):
+        self.queue()
+        self.submit()
+        base = self.root / '.gpubackfill'
+        base.chmod(0o700)
+        job = base / 'jobs/job'
+        status = worker._read(job / 'status.json')
+        worker._write(job / 'STARTED', {'pid': 99999999}, exclusive=True)
+        worker._write(job / 'status.json', dict(status, status='waiting', worker_pid=99999999))
+        release = base / 'releases' / ('c' * 64)
+        release.mkdir(parents=True)
+        (release / 'worker.py').write_text('# detached worker fixture\n')
+        inspect = worker._inspection_active
+
+        with worker._lock(base / 'locks/admission.lock') as writer:
+            def sample_after_writer(*args, **kwargs):
+                try:
+                    return inspect(*args, **kwargs)
+                except worker._InspectionPending:
+                    writer.close()
+                    raise
+
+            with mock.patch.object(worker, '_inspection_active', side_effect=sample_after_writer) as inspect_again, \
+                    mock.patch.object(worker.subprocess, 'Popen') as launch:
+                worker.resume_interrupted(self.root, release)
+                self.assertEqual(inspect_again.call_count, 2)
+                launch.assert_called_once()
+
+    def test_next_status_upgrades_and_continues_verified_previous_progress_once(self):
+        import bootstrap
+
+        base = self.root / '.gpubackfill'
+        files = {name: (SOURCE / name).read_bytes().decode('utf-8') for name in bootstrap.FILES}
+        previous_source = os.environ.get('UXUCODE_GPU_BACKFILL_BASELINE')
+        earlier = ({name: (Path(previous_source) / name).read_text(encoding='utf-8') for name in bootstrap.FILES}
+                   if previous_source else {**files, 'worker.py': files['worker.py'] + '\n# Previous release\n'})
+        previous = bootstrap.identity(earlier)
+        current = bootstrap.identity(files)
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        smi = bin_dir / 'nvidia-smi'
+        smi.write_text('#!/bin/sh\ncase "$1" in\n'
+                       '--query-gpu=*) echo "0, GPU-a, NVIDIA RTX 4090, 24000, 20000, 0";;\n'
+                       '--query-compute-apps=*) :;;\nesac\n')
+        smi.chmod(0o700)
+        env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'])
+
+        def rpc(action, bundle=files):
+            envelope = dict(request=dict(action=action, root=str(self.root)), files=bundle,
+                            release_id=bootstrap.identity(bundle))
+            output = subprocess.run([sys.executable, '-I', '-B', str(SOURCE / 'bootstrap.py')],
+                                    input=json.dumps(envelope), text=True, capture_output=True, check=True,
+                                    env=env, timeout=20)
+            answer = json.loads(output.stdout)
+            self.assertNotIn('error', answer, answer)
+            return answer
+
+        self.assertEqual(rpc('prepare', earlier)['release_id'], previous)
+        job = self.park_settled_job()
+        status = worker._read(job / 'status.json')
+        worker._write(job / 'status.json', dict(status, worker_release_id=previous))
+        receipt_path = job / 'attempts/attempt-0001/receipt.json'
+        receipt = receipt_path.read_bytes()
+        request = (job / 'request.json').read_bytes()
+        self.submit(self.request(job_id='unknown'))
+        unknown = base / 'jobs/unknown'
+        unknown_state = worker._read(unknown / 'status.json')
+        worker._write(unknown / 'status.json', dict(unknown_state, status='waiting_resume', attempt=1,
+                                                   worker_release_id=previous))
+        self.submit(self.request(job_id='unstarted'))
+        unstarted = base / 'jobs/unstarted'
+        queued = worker._read(unstarted / 'status.json')
+        worker._write(unstarted / 'STARTED', dict(pid=99999999), exclusive=True)
+        worker._write(unstarted / 'status.json', dict(queued, status='waiting', worker_pid=99999999,
+                                                     worker_release_id=previous, runtime_seconds=0))
+
+        # The release can switch while another worker still owns this job.
+        with worker._lock(job / 'task.lock', existing=True):
+            view = rpc('status')
+            self.assertEqual(view['active_release_id'], current)
+            self.assertEqual(worker._read(base / 'current.json')['release_id'], current)
+            self.assertFalse((job / 'attempts/attempt-0001/recovery.json').exists())
+
+        rpc('status')
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            updated = worker._read(job / 'status.json')
+            queued_result = worker._read(unstarted / 'status.json')
+            if updated['status'] == 'completed' and queued_result['status'] == 'completed':
+                break
+            time.sleep(.05)
+        else:
+            worker.dispatch(dict(action='cancel', root=str(self.root), job_id='job'))
+            self.fail('verified continuation did not finish: ' + repr((updated, queued_result)))
+        self.assertEqual((updated['attempt'], updated['worker_release_id'], updated['request_id']),
+                         (2, current, status['request_id']))
+        self.assertEqual((queued_result['attempt'], queued_result['worker_release_id'], queued_result['request_id']),
+                         (1, current, queued['request_id']))
+        self.assertEqual(receipt_path.read_bytes(), receipt)
+        self.assertEqual((job / 'request.json').read_bytes(), request)
+        mark = job / 'attempts/attempt-0001/recovery.json'
+        approval = mark.read_bytes()
+        self.assertEqual(json.loads(approval)['authorization'], 'upgrade')
+        rpc('status')
+        self.assertEqual(mark.read_bytes(), approval)
+        self.assertFalse((job / 'attempts/attempt-0003').exists())
+        self.assertFalse((unstarted / 'attempts/attempt-0002').exists())
+        self.assertFalse((unknown / 'attempts').exists())
 
     def test_reaped_leader_with_detached_descendant_never_signals_old_group(self):
         self.queue()
@@ -817,7 +1052,7 @@ for _ in range(500):
 sys.exit(1)
 '''
         self.submit(self.request(command=[sys.executable, '-c', script], max_runtime_seconds=None,
-                                 resume={'enabled': True, 'max_restarts': 0, 'grace_seconds': 1}))
+                                 resume={'enabled': True, 'max_restarts': 0, 'grace_seconds': 10}))
         with mock.patch.object(worker, '_pressure', side_effect=inspect):
             worker.run_job(self.root, 'job', poll_interval=0.02)
         return worker._read(self.root / '.gpubackfill/jobs/job/attempts/attempt-0001/receipt.json')
@@ -1059,7 +1294,7 @@ sys.exit(17)
         try:
             self.assertFalse(accepted['duplicate'])
             waiting = wait_for(lambda value: value['status'] == 'waiting_resume'
-                               and value['reason'] == 'no_admitted_GPU')
+                               and value['reason'] == 'GPU_memory_headroom')
             self.assertEqual(waiting['runtime_seconds'], state['runtime_seconds'])
             self.assertNotIn('returncode', waiting)
             self.assertEqual(waiting['last_attempt'], state['last_attempt'])

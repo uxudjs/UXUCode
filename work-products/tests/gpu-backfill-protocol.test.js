@@ -22,7 +22,12 @@ test('stdio exposes GPUBackfill tools with explicit GPU selection and error resu
   assert.equal(byId.get(1).result.serverInfo.name, 'GPUBackfill');
   assert.equal(byId.get(1).result.serverInfo.version, require('../../Codex/.codex-plugin/plugin.json').version);
   assert.match(byId.get(1).result.instructions, /ask.*user/i);
-  assert.deepEqual(byId.get(2).result.tools.map((tool) => tool.name).sort(), ['gpu_probe', 'gpu_prepare', 'gpu_create_queue', 'gpu_submit', 'gpu_status', 'gpu_recover', 'gpu_cancel', 'gpu_queue_control'].sort());
+  assert.deepEqual(byId.get(2).result.tools.map((tool) => tool.name).sort(), ['gpu_probe', 'gpu_prepare', 'gpu_create_queue', 'gpu_plan', 'gpu_submit', 'gpu_status', 'gpu_recover', 'gpu_cancel', 'gpu_queue_control'].sort());
+  for (const name of ['gpu_probe', 'gpu_status']) {
+    const tool = byId.get(2).result.tools.find((item) => item.name === name);
+    assert.equal(tool.annotations.readOnlyHint, false);
+    assert.match(tool.description, /synchronize/i);
+  }
   assert.equal(byId.get(3).error.code, -32602);
   assert.match(byId.get(3).error.message, /selection_confirmed/);
   assert.equal(byId.get(4).result.isError, true);
@@ -30,6 +35,26 @@ test('stdio exposes GPUBackfill tools with explicit GPU selection and error resu
   assert.equal(byId.get(5).error.code, -32601);
   assert.deepEqual(byId.get(6).result, {});
   assert.equal(replies.length, 6, 'notifications have no response and stdout contains only JSON-RPC');
+});
+
+test('parallel planning requires dependency declarations and routes a plan without submitting', async () => {
+  const { createHandler } = require(entry);
+  const calls = [];
+  const handle = createHandler(async (_target, request) => { calls.push(request); return { ready: [] }; });
+  await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'plan-contract', version: '1' }
+  } });
+  const job = { job_id: 'dependent', command: ['python', 'work.py'], cwd: '/project',
+    memory_mib: 1024, host_memory_mib: 128, max_runtime_seconds: 45,
+    resume: { stop_protocol: 'checkpoint_exit_75' }, disk: { paths: ['/project/output'], growth_mib: 10, checkpoint_mib: 2, safety_mib: 1 } };
+  const plan = (jobs) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+    name: 'gpu_plan', arguments: { target: { root: '/project', python: '/env/bin/python' }, queue_id: 'shared', jobs }
+  } });
+  assert.match((await plan([{ job }])).error?.message ?? '', /depends_on/);
+  assert.match((await plan([{ job: { ...job, resume: {} }, depends_on: [] }])).error?.message ?? '', /checkpoint_exit_75/);
+  const jobs = [{ job, depends_on: ['earlier'] }];
+  assert.equal((await plan(jobs)).result?.isError, false);
+  assert.deepEqual(calls, [{ action: 'plan', queue_id: 'shared', jobs }]);
 });
 
 test('schema validates nested budgets before any target execution', async () => {

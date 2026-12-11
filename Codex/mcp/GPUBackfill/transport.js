@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const childProcess = require('node:child_process');
 
-const ACTIONS = new Set(['probe', 'prepare', 'create_queue', 'submit', 'recover', 'status', 'cancel', 'queue_control']);
+const ACTIONS = new Set(['probe', 'prepare', 'create_queue', 'plan', 'submit', 'recover', 'status', 'cancel', 'queue_control']);
 const FILES = ['checkpoint.py', 'disk.py', 'worker.py'];
 const MAX_OUTPUT = 4 * 1024 * 1024;
 
@@ -56,7 +56,7 @@ function bundleIdentity(files) {
 }
 
 function loadBundle() {
-  return Object.fromEntries(FILES.map(name => [name, fs.readFileSync(path.join(__dirname, name), 'utf8')]));
+  return Object.fromEntries(FILES.map(name => [name, fs.readFileSync(path.join(__dirname, name), 'utf8').replaceAll('\r\n', '\n')]));
 }
 
 function windowsSSH() {

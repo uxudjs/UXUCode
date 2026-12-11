@@ -112,10 +112,14 @@ cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
 
 显存未知时可按已核准的 `memory_mib` 提交，也可独立授权相同模型、批量、精度和最大输入形状的限时试跑，覆盖首次优化器更新及峰值阶段。用 `gpu_status` 核对成功完成的 NVIDIA 进程组峰值，将同一负载和硬件的峰值写入 `memory_estimate.observed_peak_mib`，并设置 `workload_key`。相符的成功记录也可复用，估算和硬上限分别核算。
 
+宿主加载新版 MCP 后，下次调用已有项目时自动同步服务器脚本。运行中的 worker 继续原任务。任务能证明尚未启动，或具备同一次尝试的 STOP 回执、退出码 75 和有效断点时，在原授权与预算内自动接回。
+
+多项作业可先用 `gpu_plan` 在已确认的队列上规划。`jobs` 中每项提供与上例相同结构的 `job` 和 `depends_on`，独立作业填 `[]`。告诉 AI 各项依赖与共用输出，再按 `ready` 提交获准的并行作业。主机 RAM 准入只抵扣能验证的已驻留匿名内存，其他用量保留原预留。
+
 | 状态 | 如何查看 |
 |---|---|
-| `waiting`、`waiting_resume` | 查看资源等待原因和当前尝试。控制端退出或短暂断线后，Linux worker 继续排队和执行。 |
-| `running`、`stopping` | 核对尝试、预算和 `worker_release_id`。服务端活跃发行由 `gpu_prepare` 的回执确认。 |
+| `waiting`、`waiting_resume` | 查看 `reason` 区分 RAM、显存和锁忙。`last_admission_sample` 带有最近有效检查的时间，`last_attempt` 保存上一尝试的退出回执。控制端断线后，Linux worker 继续排队和执行。 |
+| `running`、`stopping` | 核对尝试、预算和 `worker_release_id`。`gpu_status.active_release_id` 显示服务端当前发行。 |
 | `completed`、`failed`、`cancelled` | 读取结算回执。实际超出显存硬上限和取消都会终止自动续跑。 |
 | `needs_verification` | 核对停止原因、原请求和租约。经证据确认的未启动提交可用 `gpu_recover` 的 `attempt: 0`，已有尝试则须核对 STOP、退出码和完整断点。恢复须有明确授权。 |
 
@@ -266,10 +270,14 @@ cp work-products/tests/fixtures/gpu-backfill-rounds.py /srv/gpu-demo/rounds.py
 
 顯存未知時可按核准的 `memory_mib` 提交，也可單獨授權相同模型、批次、精度與最大輸入形狀的限時試跑，涵蓋首次 optimizer step 和顯存高峰。以 `gpu_status` 核對成功完成的 NVIDIA 程序群組峰值，將同一負載和硬體的峰值填入 `memory_estimate.observed_peak_mib` 並指定 `workload_key`。也能沿用相符的成功紀錄，估算與硬上限分開核算。
 
+宿主載入新版 MCP 後，下次呼叫既有專案時會自動同步伺服器端腳本。執行中的 worker 繼續原工作。工作能證明尚未啟動，或具備同次嘗試的 STOP 回執、退出碼 75 和有效斷點時，會在原授權與預算內自動接回。
+
+多項工作可先用 `gpu_plan` 在已確認的佇列上規劃。`jobs` 中每項提供與上例相同結構的 `job` 和 `depends_on`，獨立工作填 `[]`。告訴 AI 各項依賴與共用輸出，再按 `ready` 提交獲准的並行工作。主機 RAM 准入只抵扣可驗證的已駐留匿名記憶體，其餘用量保留原預留。
+
 | 狀態 | 如何查看 |
 |---|---|
-| `waiting`、`waiting_resume` | 查看資源等待原因與目前嘗試。控制端關閉或短暫斷線後，Linux worker 繼續排隊與執行。 |
-| `running`、`stopping` | 核對嘗試、預算和 `worker_release_id`。伺服器端啟用的發行由 `gpu_prepare` 回執確認。 |
+| `waiting`、`waiting_resume` | 查看 `reason` 區分 RAM、顯存和鎖忙。`last_admission_sample` 帶有最近有效檢查的時間，`last_attempt` 保存上一次嘗試的退出回執。控制端斷線後，Linux worker 繼續排隊與執行。 |
+| `running`、`stopping` | 核對嘗試、預算和 `worker_release_id`。`gpu_status.active_release_id` 顯示伺服器端目前發行。 |
 | `completed`、`failed`、`cancelled` | 讀取結算回執。實際超出顯存硬上限與取消均會終止自動續跑。 |
 | `needs_verification` | 核對停止原因、原請求與租約。有證據證明從未啟動目標的工作可用 `gpu_recover` 的 `attempt: 0`。已有嘗試須核對 STOP、退出碼與完整斷點。接回須經明確授權。 |
 
@@ -420,10 +428,14 @@ Use these parameters with `gpu_submit` after creating the `demo` queue.
 
 For an unknown peak, submit at the authorized `memory_mib` cap or run a separately approved, bounded trial using the same model, batch size, precision and largest input shape. Include the first optimizer step and peak-memory phases. Verify the completed NVIDIA process-group peak with `gpu_status`. Supply it as `memory_estimate.observed_peak_mib` with the same `workload_key` and hardware. Matching successful jobs can also supply history. The estimate and hard cap are enforced independently.
 
+After the host loads the updated MCP, the next call to an existing project synchronizes the server runtime. Running workers continue their jobs. Automatic continuation uses the original authorization and budgets. It requires proof the job never started or a matching STOP record, exit code 75 and a valid checkpoint from the same attempt.
+
+Use `gpu_plan` on the confirmed queue to plan several jobs. Each entry in `jobs` contains a `job` with the same fields as the example above and a `depends_on` list. Use `[]` for independent jobs. Share dependencies and common outputs with the AI, then submit the authorized `ready` group. Host RAM admission credits verified anonymous resident memory against existing reservations.
+
 | Status | What to check |
 |---|---|
-| `waiting`, `waiting_resume` | Check the resource wait reason and current attempt. The detached Linux worker continues after client closure or a brief disconnect. |
-| `running`, `stopping` | Check the attempt, budgets and `worker_release_id`. The `gpu_prepare` receipt identifies the active release on the controller. |
+| `waiting`, `waiting_resume` | Check `reason` for RAM, VRAM or lock contention. `last_admission_sample` timestamps the last valid capacity check. `last_attempt` holds the previous exit receipt. The detached Linux worker continues after a disconnect. |
+| `running`, `stopping` | Check the attempt, budgets and `worker_release_id`. `gpu_status.active_release_id` shows the current server release. |
 | `completed`, `failed`, `cancelled` | Read the settled receipt. A measured hard-cap breach or cancellation ends automatic retries. |
 | `needs_verification` | Check the reason, original request and leases. A provably unstarted submission can use `gpu_recover` with `attempt: 0`. A started attempt requires STOP, exit and checkpoint evidence. Recovery requires explicit authorization. |
 

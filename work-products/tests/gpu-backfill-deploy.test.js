@@ -211,6 +211,25 @@ test('Linux release preparation is idempotent and an update preserves old code a
   assert.equal(fs.readFileSync(path.join(state, 'jobs/sentinel.json'), 'utf8'), '{"keep":true}');
 });
 
+test('the next status syncs an owned project and an older controller cannot replace a newer runtime', linuxOnly, () => {
+  const item = fixture();
+  const old = runtime();
+  const current = runtime(2);
+  current['worker.py'] = "RUNTIME_VERSION = '5.8.0'\n" + current['worker.py'];
+  assert.equal(rpc(item, 'prepare', old).updated, true);
+  const pointer = path.join(item.directory, '.gpubackfill/current.json');
+  const latest = rpc(item, 'status', current);
+  assert.equal(latest.version, 2);
+  const id = transport.bundleIdentity(current);
+  assert.equal(latest.active_release_id, id);
+  assert.equal(JSON.parse(fs.readFileSync(pointer, 'utf8')).release_id, id);
+  const lagging = rpc(item, 'status', old);
+  assert.equal(lagging.version, 1, 'the older controller uses its bundled reader, not uploaded code');
+  assert.equal(lagging.active_release_id, id);
+  assert.equal(rpc(item, 'prepare', old).updated, false);
+  assert.equal(JSON.parse(fs.readFileSync(pointer, 'utf8')).release_id, id);
+});
+
 test('Linux bootstrap rejects upload tampering before creating any state', linuxOnly, () => {
   const item = fixture();
   const result = rpc(item, 'prepare', runtime(), { release_id: '0'.repeat(64) });
@@ -266,8 +285,40 @@ test('Linux staging self-check failure never activates the new release', linuxOn
   assert.equal(fs.existsSync(path.join(state, 'releases', transport.bundleIdentity(broken))), false);
 });
 
+test('Linux release publication can retry after an interrupted update', linuxOnly, () => {
+  const item = fixture();
+  const first = rpc(item, 'prepare');
+  const files = runtime(2);
+  const releaseId = transport.bundleIdentity(files);
+  const injection = `
+    link, rename = os.link, os.rename
+
+    def interrupted_link(source, target, **options):
+        if Path(target).name == "disk.py":
+            raise OSError("simulated publication interruption")
+        return link(source, target, **options)
+
+    def interrupted_rename(source, target):
+        if Path(source).name.startswith(".incoming-"):
+            raise OSError("simulated publication interruption")
+        return rename(source, target)
+
+    os.link, os.rename = interrupted_link, interrupted_rename
+`;
+  const interrupted = runPython(bootstrapSource.replace('if __name__ == "__main__":', `if __name__ == "__main__":${injection}`),
+    JSON.stringify({ request: { action: 'prepare', root: item.root }, files, release_id: releaseId }));
+  assert.equal(interrupted.status, 0, interrupted.stderr);
+  assert.match(JSON.parse(interrupted.stdout).error, /simulated publication interruption/);
+
+  const state = path.join(item.directory, '.gpubackfill');
+  const pointer = () => JSON.parse(fs.readFileSync(path.join(state, 'current.json'), 'utf8')).release_id;
+  assert.equal(pointer(), first.release_id);
+  assert.equal(rpc(item, 'prepare', files).release_id, releaseId);
+  assert.equal(pointer(), releaseId);
+});
+
 test('real Linux workers survive control disconnect and stay pinned across release switches', {
-  ...linuxOnly, timeout: 120000
+  ...linuxOnly, timeout: 180000
 }, async (context) => {
   const item = fixture();
   const binaryDirectory = path.join(item.directory, 'bin');
@@ -338,10 +389,11 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     // Each invoke has already closed its control process before this state read.
     const running = await waitFor('cancel-me', value => value.status === 'running');
     files = { ...files, 'worker.py': files['worker.py'] + '\n# Release switch fixture\n' };
-    const upgraded = await call({ action: 'prepare' });
-    assert.notEqual(upgraded.release_id, initial.release_id);
+    const upgraded = (await call({ action: 'status', job_id: 'cancel-me' })).active_release_id;
+    assert.notEqual(upgraded, initial.release_id);
     const current = JSON.parse(fs.readFileSync(path.join(item.directory, '.gpubackfill/current.json'), 'utf8'));
-    assert.equal(current.release_id, upgraded.release_id);
+    assert.equal(upgraded, transport.bundleIdentity(files));
+    assert.equal(current.release_id, upgraded);
     const pinned = await waitFor('cancel-me', value => value.status === 'running');
     assert.equal(pinned.worker_pid, running.worker_pid);
     const command = runPython('import json,sys; from pathlib import Path; ' +
@@ -349,7 +401,7 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     String(pinned.worker_pid));
     assert.equal(command.status, 0, command.stderr);
     assert.equal(JSON.parse(command.stdout)[2], path.posix.join(initial.release_dir, 'worker.py'));
-    context.diagnostic(`current=${upgraded.release_id}, running worker ${pinned.worker_pid} pinned to ${initial.release_id}`);
+    context.diagnostic(`current=${upgraded}, running worker ${pinned.worker_pid} pinned to ${initial.release_id}`);
     const kept = await waitFor('keep-running', value => terminal.has(value.status));
     assert.equal(kept.status, 'completed', JSON.stringify(kept));
     assert.equal(fs.readFileSync(path.join(item.directory, 'completed-marker'), 'utf8'), 'done');
@@ -377,8 +429,8 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     assert.equal(fromOldRelease.jobs[0].status, 'running');
     assert.equal(fromOldRelease.jobs[0].disk.effective.total_mib, 11);
     assert.equal(fromOldRelease.jobs[0].gpu_memory.estimate_mib, 768);
-    assert.equal(fromOldRelease.jobs[0].worker_release_id, upgraded.release_id);
-    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), [upgraded.release_dir, [384]]);
+    assert.equal(fromOldRelease.jobs[0].worker_release_id, upgraded);
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), [path.posix.join(item.root, '.gpubackfill/releases', upgraded), [384]]);
     assert.equal((await waitFor('cancel-me', value => value.status === 'running')).worker_pid, pinned.worker_pid);
     fs.writeFileSync(path.join(item.directory, 'finish-pool'), '');
     const resumed = await waitFor('paused', value => terminal.has(value.status));
@@ -388,6 +440,26 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     assert.equal(cancelled.status, 'cancelled');
     assert.equal(cancelled.worker_pid, pinned.worker_pid);
     assert.equal(cancelled.last_attempt.reason, 'cancelled');
+
+    const finishPlanned = path.join(item.directory, 'finish-planned');
+    const waitForFinish = stopSetup + 'while time.monotonic()<end and not stop.exists() and not Path("finish-planned").exists(): time.sleep(0.05)\n';
+    const candidates = ['parallel-one', 'parallel-two'].map(id => ({
+      job: { ...job(id, waitForFinish), resume: { stop_protocol: 'checkpoint_exit_75', grace_seconds: 10 } },
+      depends_on: []
+    }));
+    const plan = await call({ action: 'plan', queue_id: 'adaptive', jobs: candidates });
+    assert.deepEqual(plan.waiting, []);
+    assert.deepEqual(plan.ready.map(item => [item.job_id, item.gpus[0].uuid]),
+      candidates.map(({ job }) => [job.job_id, nextGPU.uuid]));
+    for (const { job } of candidates) {
+      assert.equal((await call({ action: 'submit', queue_id: 'adaptive', job })).status, 'queued');
+      jobs.push(job.job_id);
+    }
+    const concurrent = await Promise.all(candidates.map(({ job }) => waitFor(job.job_id, value => value.status === 'running')));
+    assert.ok(concurrent.every(value => value.gpu_uuids[0] === nextGPU.uuid));
+    fs.writeFileSync(finishPlanned, '');
+    const finished = await Promise.all(candidates.map(({ job }) => waitFor(job.job_id, value => terminal.has(value.status))));
+    assert.ok(finished.every(value => value.status === 'completed'));
   } finally {
     for (const id of jobs) {
       await call({ action: 'cancel', job_id: id }).catch(() => {});

@@ -1,4 +1,4 @@
-"""Fixed stdin bootstrap for read-only RPC and versioned project-local releases."""
+"""Fixed stdin bootstrap for versioned project-local releases and job control."""
 
 import fcntl
 import hashlib
@@ -12,7 +12,7 @@ import types
 import uuid
 
 FILES = ("checkpoint.py", "disk.py", "worker.py")
-ACTIONS = ("probe", "prepare", "create_queue", "submit", "recover", "status", "cancel", "queue_control")
+ACTIONS = ("probe", "prepare", "create_queue", "plan", "submit", "recover", "status", "cancel", "queue_control")
 PRODUCT = {"product": "GPUBackfill", "state_version": 2}
 
 
@@ -81,6 +81,32 @@ def release_files(directory):
     return result
 
 
+def runtime_version(files):
+    version = re.search(r"^RUNTIME_VERSION = '([0-9]+)\.([0-9]+)\.([0-9]+)'\r?$", files['worker.py'], re.M)
+    return tuple(map(int, version.groups())) if version else (0, 0, 0)
+
+
+def check_product(state):
+    marker = read_json(state / "product.json")
+    if marker != PRODUCT or type(marker["state_version"]) is not int:
+        raise ValueError("GPUBackfill state ownership conflict")
+
+
+def installed_release(state):
+    current_path = safe_path(state / "current.json")
+    if not current_path.exists():
+        return None, None
+    current = read_json(current_path)
+    release_id = current.get("release_id") if isinstance(current, dict) else None
+    if not isinstance(release_id, str) or not re.fullmatch(r"[0-9a-f]{64}", release_id):
+        raise ValueError("Invalid active release record")
+    release = state / "releases" / release_id
+    files = release_files(release)
+    if identity(files) != release_id:
+        raise ValueError("Active release content is damaged")
+    return release, files
+
+
 def ensure_release(root, files, release_id):
     state = root / ".gpubackfill"
     safe_path(state)
@@ -88,11 +114,12 @@ def ensure_release(root, files, release_id):
         state.mkdir(mode=0o700)
     except FileExistsError:
         safe_path(state, "directory")
-        marker = read_json(state / "product.json")
-        if marker != PRODUCT or type(marker["state_version"]) is not int:
-            raise ValueError("GPUBackfill state ownership conflict")
+        check_product(state)
     else:
         write_new(state / "product.json", json_bytes(PRODUCT))
+    previous, previous_files = installed_release(state)
+    if previous is not None and (previous.name == release_id or runtime_version(previous_files) > runtime_version(files)):
+        return previous, False
     lock_path = safe_path(state / "deploy.lock")
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -101,14 +128,9 @@ def ensure_release(root, files, release_id):
         fcntl.flock(fd, fcntl.LOCK_EX)
         releases = new_directory(state / "releases")
         current_path = safe_path(state / "current.json")
-        previous = None
-        if current_path.exists():
-            current = read_json(current_path)
-            previous = current.get("release_id")
-            if not isinstance(previous, str) or not re.fullmatch(r"[0-9a-f]{64}", previous):
-                raise ValueError("Invalid active release record")
-            if identity(release_files(releases / previous)) != previous:
-                raise ValueError("Active release content is damaged")
+        previous, previous_files = installed_release(state)
+        if previous is not None and runtime_version(previous_files) > runtime_version(files):
+            return previous, False
         release = safe_path(releases / release_id)
         if release.exists():
             if release_files(release) != files:
@@ -123,21 +145,15 @@ def ensure_release(root, files, release_id):
                 raise ValueError("Staged release failed integrity verification")
             if not callable(getattr(load_worker(files, staging), "dispatch", None)):
                 raise ValueError("Runtime self-check failed: dispatch entry is missing")
-            # Exclusive publication; only current.json makes a complete release active.
-            release.mkdir(mode=0o700)
-            for name in FILES:
-                os.link(str(staging / name), str(release / name), follow_symlinks=False)
-            if release_files(release) != files:
-                raise ValueError("Published release failed verification")
-            for name in FILES:
-                (staging / name).unlink()
-            staging.rmdir()
-        if previous != release_id:
+            # Publish the complete directory before making it active.
+            os.rename(str(staging), str(release))
+        updated = previous != release
+        if updated:
             temporary = state / (".current-" + uuid.uuid4().hex)
             write_new(temporary, json_bytes({"release_id": release_id}))
             safe_path(current_path)
             os.replace(str(temporary), str(current_path))
-        return release, previous != release_id
+        return release, updated
     finally:
         os.close(fd)
 
@@ -171,16 +187,43 @@ def main(envelope):
     if not isinstance(root_value, str) or root_value == "/" or os.path.normpath(root_value) != root_value:
         raise ValueError("Invalid project root")
     root = safe_path(root_value, "directory")
-    if request["action"] in ("submit", "recover"):
-        worker = load_worker(files, None)
-        return worker.dispatch(request, prepare_release=lambda: ensure_release(root, files, release_id)[0])
+    action = request["action"]
+    state = safe_path(root / ".gpubackfill")
+    deployed = safe_path(state / "current.json").exists()
     release = None
-    if request["action"] in ("prepare", "create_queue"):
-        release, updated = ensure_release(root, files, release_id)
-        if request["action"] == "prepare":
-            return {"product": "GPUBackfill", "release_id": release_id, "release_dir": str(release), "updated": updated}
-    worker = load_worker(files, release)
-    return worker.dispatch(request, release_dir=str(release) if release else None)
+
+    def resume_eligible(worker):
+        if deployed and release and release.name == release_id:
+            resume = getattr(worker, "resume_interrupted", None)
+            if resume is not None:
+                resume(root, release)
+
+    if action in ("submit", "recover"):
+        def prepare_release():
+            nonlocal release
+            release, _ = ensure_release(root, files, release_id)
+            if release.name != release_id:
+                raise ValueError("Project GPUBackfill is newer than this MCP. Reload the updated plugin before launching a worker.")
+            return release
+
+        worker = load_worker(files, None)
+        result = worker.dispatch(request, prepare_release=prepare_release)
+    else:
+        if deployed or action in ("prepare", "create_queue"):
+            release, updated = ensure_release(root, files, release_id)
+            if action == "prepare":
+                return {"product": "GPUBackfill", "release_id": release.name, "release_dir": str(release), "updated": updated}
+        pinned = release if release and release.name == release_id else None
+        worker = load_worker(files, pinned)
+        if action == "status":
+            resume_eligible(worker)
+        result = worker.dispatch(request, release_dir=str(pinned) if pinned else None)
+
+    if action in ("probe", "submit", "create_queue") or (action == "queue_control" and request["paused"] is False):
+        resume_eligible(worker)
+    if action == "status" and release:
+        result["active_release_id"] = release.name
+    return result
 
 
 if __name__ == "__main__":

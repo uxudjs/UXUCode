@@ -80,9 +80,12 @@ test('native Codex loads the installed GPUBackfill manifest and discovers its to
     assert.equal(gpu.serverInfo.name, 'GPUBackfill');
     assert.equal(gpu.serverInfo.version, receipt.version);
     assert.deepEqual(Object.keys(gpu.tools).sort(), [
-      'gpu_cancel', 'gpu_create_queue', 'gpu_prepare', 'gpu_probe',
+      'gpu_cancel', 'gpu_create_queue', 'gpu_plan', 'gpu_prepare', 'gpu_probe',
       'gpu_queue_control', 'gpu_recover', 'gpu_status', 'gpu_submit'
     ]);
+    assert.equal(gpu.tools.gpu_status.annotations.readOnlyHint, false);
+    assert.match(gpu.tools.gpu_status.description, /continue.*checkpointed/i);
+    assert.deepEqual(gpu.tools.gpu_plan.inputSchema.properties.jobs.items.required, ['job', 'depends_on']);
     const input = gpu.tools.gpu_submit.inputSchema.properties.job.properties.memory_estimate;
     assert.deepEqual(input.required, ['workload_key']);
     assert.equal(input.properties.observed_peak_mib.minimum, 1);

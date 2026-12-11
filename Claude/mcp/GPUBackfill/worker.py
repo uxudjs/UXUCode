@@ -24,6 +24,7 @@ HOST_CRITICAL_SECONDS = 15
 STARTUP_TIMEOUT_SECONDS = 60
 PRESSURE_INSPECTION_TIMEOUT_SECONDS = 120
 PRODUCT = {'product': 'GPUBackfill', 'state_version': 2}
+RUNTIME_VERSION = '5.8.0'
 TERMINAL = {'completed', 'failed', 'cancelled', 'needs_verification'}
 STORAGE_CHANGED = {'disk_filesystem_changed', 'disk_write_directory_changed'}
 RECOVERABLE_STOPS = ('GPU_memory_headroom', 'resource_or_ledger_unavailable: admission gate busy during inspection')
@@ -187,6 +188,12 @@ def snapshot(root):
             raise ValueError('invalid NVIDIA compute identity')
         seen.add((identifier, pid))
         by_uuid[identifier]['processes'].append(dict(pid=int(pid), used_mib=_number(float(used))))
+    available = _host_available_mib()
+    return dict(gpus=cards, host_memory_mib=available, host_observed_at=time.monotonic(),
+                disk_free_mib=shutil.disk_usage(str(root)).free / 1048576)
+
+
+def _host_available_mib():
     memory = subprocess.check_output(['free', '-b'], text=True, timeout=5, env=dict(os.environ, LC_ALL='C'))
     rows = [line.split() for line in memory.splitlines() if line.strip()]
     header = ['total', 'used', 'free', 'shared', 'buff/cache', 'available']
@@ -195,8 +202,7 @@ def snapshot(root):
     values = [int(v) for v in rows[1][1:]]
     if values[0] <= 0 or any(v < 0 or v > values[0] for v in values):
         raise ValueError('invalid host memory range')
-    return dict(gpus=cards, host_memory_mib=values[-1] / 1048576,
-                disk_free_mib=shutil.disk_usage(str(root)).free / 1048576)
+    return values[-1] / 1048576
 
 
 def _inventory(cards):
@@ -236,7 +242,7 @@ def _paused(base, queue_id):
     return value['paused']
 
 
-def validate_job(job, root, queue):
+def validate_job(job, root, queue, *, sample=None):
     if not isinstance(job, dict) or set(job) - JOB_FIELDS:
         raise ValueError('unknown task fields')
     required = {'job_id', 'command', 'cwd', 'memory_mib', 'host_memory_mib', 'max_runtime_seconds', 'disk'}
@@ -273,7 +279,7 @@ def validate_job(job, root, queue):
     result['disk_basis'] = disk.prepare(_path(root, directory=True), job['disk'])
     result.update(queue_id=queue['queue_id'], gpu_uuids=queue['gpu_uuids'],
                   inventory_id=queue['inventory_id'], allow_external=queue['allow_external'])
-    current = snapshot(root)
+    current = sample if sample is not None else snapshot(root)
     if _inventory(current['gpus']) != queue['inventory_id']:
         raise ValueError('hardware inventory changed; probe and select again')
     cards = [g for g in current['gpus'] if g['uuid'] in queue['gpu_uuids']]
@@ -422,6 +428,84 @@ def _host_usage_mib(group):
     return total_kib / 1024
 
 
+def _leader_start_ticks(pid):
+    header, sep, tail = (Path('/proc') / str(pid) / 'stat').read_text(encoding='utf-8').rpartition(') ')
+    fields = tail.split()
+    if (not sep or not header.startswith(str(pid) + ' (') or len(fields) < 20
+            or fields[0] in ('Z', 'X') or (int(fields[2]), int(fields[3])) != (pid, pid)):
+        raise ValueError('unverifiable host process leader')
+    return int(fields[19])
+
+
+def _leader_anon_mib(pid, start):
+    if _leader_start_ticks(pid) != start:
+        raise ValueError('host process start identity changed')
+    with (Path('/proc') / str(pid) / 'smaps_rollup').open(encoding='utf-8') as memory:
+        pss = next((line.split() for line in memory if line.startswith('Pss_Anon:')), [])
+    if (len(pss) != 3 or pss[2] != 'kB' or not pss[1].isdecimal()
+            or _leader_start_ticks(pid) != start):
+        raise ValueError('unverifiable anonymous host memory')
+    return int(pss[1]) // 1024
+
+
+def _sample_for_admission(root, base, active):
+    sample = snapshot(root)
+    observed_at = sample.get('host_observed_at')
+    if observed_at is None or not any(r['pgid'] is not None for r in active):
+        return sample
+    try:
+        boot = _boot_id()
+    except (OSError, ValueError):
+        return sample
+    first, identities = {}, {}
+    for reservation in active:
+        identifier, pid = reservation['reservation_id'], reservation['pgid']
+        if pid is None:
+            continue
+        try:
+            proof = _read(base / 'state/reservations' / (identifier + '.host-identity'))
+            if (not isinstance(proof, dict) or set(proof) != {'boot_id', 'pid', 'start_ticks'}
+                    or proof['boot_id'] != boot or type(proof['pid']) is not int or proof['pid'] != pid
+                    or type(proof['start_ticks']) is not int or proof['start_ticks'] < 0):
+                continue
+            first[identifier] = _leader_anon_mib(pid, proof['start_ticks'])
+            identities[identifier] = pid, proof['start_ticks']
+        except (OSError, ValueError):
+            continue
+    if not first:
+        return sample
+    try:
+        available = min(sample['host_memory_mib'], _host_available_mib())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return sample
+    verified = {}
+    for identifier, (pid, start) in identities.items():
+        try:
+            verified[identifier] = min(first[identifier], _leader_anon_mib(pid, start))
+        except (OSError, ValueError):
+            continue
+    if time.monotonic() - observed_at > 2:
+        return sample
+    return dict(sample, host_memory_mib=available, host_resident_mib=verified)
+
+
+def _admission_inputs(root, base, read_active=None):
+    read_active = read_active or _active
+    active = read_active(base)
+    sample = _sample_for_admission(root, base, active)
+    if sample.get('host_resident_mib') and read_active(base) != active:
+        raise _InspectionPending('reservation ledger changed during host memory inspection')
+    return sample, active
+
+
+def _host_reservations(sample, active):
+    resident = sample.get('host_resident_mib', {})
+    credit = sum(min(r['host_memory_mib'], resident.get(r['reservation_id'], 0)) for r in active)
+    return dict(available_mib=_number(sample['host_memory_mib']), resident_credit_mib=credit,
+                remaining_reserved_mib=sum(r['host_memory_mib'] for r in active) - credit,
+                emergency_floor_mib=HOST_CRITICAL_MIB)
+
+
 class Reservation:
     def __init__(self, base, record, gpu_locks, slot_lock, write_directories):
         self.base, self.record = base, record
@@ -441,6 +525,11 @@ class Reservation:
     def set_process(self, pid):
         if self.record['pgid'] is not None or os.getpgid(pid) != pid:
             raise ValueError('target must lead its newly created process group')
+        try:
+            proof = dict(boot_id=_boot_id(), pid=pid, start_ticks=_leader_start_ticks(pid))
+            _write(self.path.with_suffix('.host-identity'), proof, exclusive=True)
+        except (OSError, ValueError):
+            pass  # An unverified process retains its full host memory reservation.
         self.record = dict(self.record, pgid=pid)
         _write(self.path, self.record)
 
@@ -461,8 +550,9 @@ class Reservation:
 def _capacities(request, sample, active, note_wait=None):
     if _inventory(sample['gpus']) != request['inventory_id']:
         raise ValueError('hardware inventory changed; select again')
-    host_required = request['host_memory_mib'] + sum(r['host_memory_mib'] for r in active)
-    if _number(sample['host_memory_mib']) < max(HOST_CRITICAL_MIB, host_required):
+    host = _host_reservations(sample, active)
+    host_required = request['host_memory_mib'] + host['remaining_reserved_mib']
+    if host['available_mib'] < max(host['emergency_floor_mib'], host_required):
         if note_wait is not None:
             note_wait('host_memory_mib_headroom')
         return []
@@ -501,14 +591,64 @@ def _capacities(request, sample, active, note_wait=None):
     return sorted(result, key=lambda item: (item[1], item[0]['uuid']))
 
 
-def acquire(root, request, attempt, disk_state=None, *, note_wait=None):
+def _gpu_budgets(request):
+    return ([request['memory_mib']] if request['gpu_count'] == 1
+            else request['multi_gpu']['memory_mib_per_gpu'])
+
+
+def _placement(request, candidates, claim=None):
+    budgets = _gpu_budgets(request)
+    multi = request.get('multi_gpu')
+    chosen = [None] * len(budgets)
+    chosen_ids = set()
+    for rank, budget in sorted(enumerate(budgets), key=lambda item: -item[1]):
+        busy = too_small = False
+        for card, free in candidates:
+            identifier = card['uuid']
+            if identifier in chosen_ids or (multi is not None and card['name'] not in multi['compatible_models']):
+                continue
+            if free < budget:
+                too_small = True
+                continue
+            if claim is not None and not claim(identifier):
+                busy = True
+                continue
+            chosen_ids.add(identifier)
+            chosen[rank] = dict(uuid=identifier, memory_mib=budget)
+            break
+        else:
+            if busy:
+                return None, 'GPU_lease_busy'
+            return None, 'GPU_memory_headroom' if too_small else 'no_admitted_GPU'
+    return chosen, None
+
+
+def acquire(root, request, attempt, disk_state=None, *, note_wait=None, note_sample=None):
     base = _base(root, create=True)
     wait_reasons = []
+    observed = None
+
+    def report(reason):
+        if observed is not None:
+            note_sample(dict(observed, reason=reason))
 
     def blocked(reason):
+        reason = wait_reasons[0] if wait_reasons else reason
+        report(reason)
         if note_wait is not None:
-            note_wait(wait_reasons[0] if wait_reasons else reason)
+            note_wait(reason)
         return None
+
+    def capacities_now():
+        nonlocal observed
+        sampled, active = _admission_inputs(root, base)
+        candidates = _capacities(request, sampled, active, note_wait=wait_reasons.append)
+        if note_sample is not None:
+            observed = dict(sampled_at=time.time(), host_memory=_host_reservations(sampled, active),
+                            disk_free_mib=sampled['disk_free_mib'],
+                            gpus=[dict(uuid=card['uuid'], memory_free_mib=card['memory_free_mib'])
+                                  for card in sampled['gpus'] if card['uuid'] in request['gpu_uuids']])
+        return candidates
 
     gate = _lock(base / 'locks/admission.lock')
     if gate is None:
@@ -522,29 +662,19 @@ def acquire(root, request, attempt, disk_state=None, *, note_wait=None):
         disk.validate_state(effective)
         request = dict(request, disk=effective)
         write_directories = disk.directory_identities(root, effective['paths'], effective['filesystem'])
-        candidates = _capacities(request, snapshot(root), _active(base), wait_reasons.append)
-        budgets = ([request['memory_mib']] if request['gpu_count'] == 1
-                   else request['multi_gpu']['memory_mib_per_gpu'])
-        multi = request.get('multi_gpu')
-        chosen = [None] * len(budgets)
-        chosen_ids = set()
-        for rank, budget in sorted(enumerate(budgets), key=lambda item: -item[1]):
-            busy = False
-            for card, free in candidates:
-                identifier = card['uuid']
-                if free < budget or identifier in chosen_ids or (multi is not None and card['name'] not in multi['compatible_models']):
-                    continue
-                stream = _lock(base / 'locks' / (identifier + '.lock'), shared=request['resume']['enabled'])
-                if stream is None:
-                    busy = True
-                    continue
-                handles.append(stream)
-                chosen_ids.add(identifier)
-                chosen[rank] = dict(uuid=identifier, memory_mib=budget)
-                break
-            else:
-                return blocked('GPU_lease_busy' if busy else 'no_admitted_GPU')
-        fresh = {c['uuid']: free for c, free in _capacities(request, snapshot(root), _active(base), wait_reasons.append)}
+        candidates = capacities_now()
+
+        def claim(identifier):
+            stream = _lock(base / 'locks' / (identifier + '.lock'), shared=request['resume']['enabled'])
+            if stream is None:
+                return False
+            handles.append(stream)
+            return True
+
+        chosen, unavailable = _placement(request, candidates, claim)
+        if unavailable:
+            return blocked(unavailable)
+        fresh = {c['uuid']: free for c, free in capacities_now()}
         if any(fresh.get(g['uuid'], -1) < g['memory_mib'] for g in chosen):
             return blocked('GPU_capacity_changed')
         identifier = uuid.uuid4().hex
@@ -555,6 +685,7 @@ def acquire(root, request, attempt, disk_state=None, *, note_wait=None):
         _write(base / 'state/reservations' / (identifier + '.json'), record, exclusive=True)
         reservation = Reservation(base, record, handles, slot, write_directories)
         handles, slot = [], None
+        report(None)
         return reservation
     finally:
         for stream in handles + ([slot] if slot else []):
@@ -582,7 +713,9 @@ def _pressure(root, request, reservation):
         return 'disk_write_directory_changed'
     # Lease release can cross telemetry even when ledger writes are serialized.
     active = _inspection_active(reservation.base)
-    sample = snapshot(root)
+    group = reservation.record['pgid']
+    admitting = group is None
+    sample = _sample_for_admission(root, reservation.base, active) if admitting else snapshot(root)
     if _inventory(sample['gpus']) != request['inventory_id']:
         return 'hardware_inventory_changed'
     if _inspection_active(reservation.base) != active:
@@ -590,11 +723,10 @@ def _pressure(root, request, reservation):
     if not any(r['reservation_id'] == reservation.record['reservation_id'] for r in active):
         return 'reservation_missing'
     reason = None
-    group = reservation.record['pgid']
-    admitting = group is None
     host_available = _number(sample['host_memory_mib'])
     if admitting:
-        if host_available < max(HOST_CRITICAL_MIB, sum(r['host_memory_mib'] for r in active)):
+        host = reservation.host_sample = _host_reservations(sample, active)
+        if host_available < max(host['emergency_floor_mib'], host['remaining_reserved_mib']):
             reason = 'host_memory_mib_headroom'
     else:
         host_used = _host_usage_mib(group) if request.get('enforce_host_memory') else None
@@ -753,6 +885,18 @@ def _job_request(job, job_id):
     return request, request_id
 
 
+def _completed_attempt(job, state):
+    number = state.get('attempt')
+    if state.get('status') != 'completed' or type(number) is not int or not 1 <= number < 2 ** 53:
+        return False
+    attempt = _path(job / 'attempts' / ('attempt-%04d' % number), job, directory=True)
+    receipt = _read(attempt / 'receipt.json')
+    return (isinstance(receipt, dict) and set(receipt) == {'reason', 'returncode', 'runtime_seconds'}
+            and type(receipt['returncode']) is int and receipt['returncode'] == 0
+            and receipt['reason'] is None and not _path(attempt / 'STOP').exists()
+            and state.get('last_attempt') == dict(receipt, attempt=number))
+
+
 def _historical_gpu_peak(base, request):
     workload = request[ESTIMATE_FIELD]['workload_key']
     peak = 0
@@ -770,15 +914,7 @@ def _historical_gpu_peak(base, request):
                     or prior['inventory_id'] != request['inventory_id'] or prior['gpu_uuids'] != request['gpu_uuids']
                     or memory.get('limit_mib') != prior['memory_mib'] or observed > prior['memory_mib']):
                 continue
-            number = state.get('attempt')
-            if type(number) is not int or number < 1:
-                continue
-            attempt = job / 'attempts' / ('attempt-%04d' % number)
-            receipt = _read(attempt / 'receipt.json')
-            if (isinstance(receipt, dict) and set(receipt) == {'reason', 'returncode', 'runtime_seconds'}
-                    and type(receipt['returncode']) is int and receipt['returncode'] == 0
-                    and receipt['reason'] is None and not _path(attempt / 'STOP').exists()
-                    and state.get('last_attempt') == dict(receipt, attempt=number)):
+            if _completed_attempt(job, state):
                 peak = observed
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
@@ -790,6 +926,111 @@ def _estimated_gpu_mib(request, peak):
         return request['memory_mib']
     padded = max(peak * 1.25, peak + 256, max(request.get(POOL_FIELD, [0])) + 256)
     return min(request['memory_mib'], math.ceil(padded / 256) * 256)
+
+
+def _set_submission_estimate(base, job):
+    if ESTIMATE_FIELD not in job:
+        return
+    estimate = job[ESTIMATE_FIELD]
+    declared = estimate.get('observed_peak_mib', 0)
+    history = _historical_gpu_peak(base, job)
+    peak = max(declared, history)
+    if peak > job['memory_mib']:
+        raise ValueError('observed GPU memory peak exceeds the authorized cap')
+    source = 'authorized_cap'
+    if history and history >= declared:
+        source = 'matching_completed_jobs'
+    elif declared:
+        source = 'declared_observation'
+    job[ESTIMATE_FIELD] = dict(estimate, estimate_mib=_estimated_gpu_mib(job, peak),
+                               basis_peak_mib=peak or None, source=source)
+
+
+def _dependency_completed(base, job_id):
+    try:
+        job = _path(base / 'jobs' / job_id, base, directory=True)
+        state = _read(job / 'status.json')
+        _, identity = _job_request(job, job_id)
+        return (state.get('job_id') == job_id and state.get('request_id') == identity
+                and _completed_attempt(job, state))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _pack_jobs(jobs, sample, active):
+    planned = list(active)
+    ready, waiting = [], []
+    for job in jobs:
+        reasons = []
+        candidates = _capacities(job, sample, planned, reasons.append)
+        gpus, unavailable = _placement(job, candidates)
+        if unavailable:
+            waiting.append(dict(job_id=job['job_id'], reason=reasons[0] if reasons else unavailable))
+            continue
+        ready.append(dict(job_id=job['job_id'], gpus=gpus))
+        planned.append(dict(reservation_id='plan-' + job['job_id'], pgid=None, gpus=gpus,
+                            exclusive=not job['resume']['enabled'], host_memory_mib=job['host_memory_mib'],
+                            disk=job['disk']))
+    return ready, waiting
+
+
+def _plan_queue(root, base, request):
+    queue = _queue(base, request['queue_id'])
+    items = request.get('jobs')
+    if not isinstance(items, list) or not 1 <= len(items) <= 32:
+        raise ValueError('planning requires 1 to 32 jobs')
+    gate = _path(base / 'locks/admission.lock', base)
+    current, active = _admission_inputs(root, base, _inspection_active if gate.exists() else None)
+    dependencies, jobs = {}, {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {'job', 'depends_on'}:
+            raise ValueError('each planned job requires job and depends_on')
+        parents = item['depends_on']
+        if not isinstance(parents, list) or len(parents) > 32 or len({_id(parent) for parent in parents}) != len(parents):
+            raise ValueError('depends_on must list up to 32 distinct job IDs')
+        job = validate_job(item['job'], root, queue, sample=current)
+        job_id = job['job_id']
+        if job_id in jobs or _path(base / 'jobs' / job_id, base).exists():
+            raise ValueError('planned job IDs must be new and distinct')
+        jobs[job_id], dependencies[job_id] = job, parents
+
+    graph = {job_id: set(parents) & jobs.keys() for job_id, parents in dependencies.items()}
+    resolved = set()
+    while graph:
+        available = {job_id for job_id, parents in graph.items() if parents <= resolved}
+        if not available:
+            raise ValueError('planned jobs contain a dependency cycle')
+        resolved.update(available)
+        for job_id in available:
+            del graph[job_id]
+
+    existing = {parent for parents in dependencies.values() for parent in parents if parent not in jobs}
+    completed = {parent for parent in existing if _dependency_completed(base, parent)}
+    paused = _paused(base, queue['queue_id'])
+    eligible, waiting = [], []
+    for job_id, job in jobs.items():
+        pending = [parent for parent in dependencies[job_id] if parent not in completed]
+        if pending:
+            waiting.append(dict(job_id=job_id, reason='dependencies_pending', depends_on=pending))
+            continue
+        if paused:
+            waiting.append(dict(job_id=job_id, reason='queue_paused'))
+            continue
+        limit, resume = job['max_runtime_seconds'], job['resume']
+        if resume['enabled'] and limit is not None and limit <= resume['grace_seconds'] + 5:
+            waiting.append(dict(job_id=job_id, reason='runtime_budget'))
+            continue
+        _set_submission_estimate(base, job)
+        budget = job.get(ESTIMATE_FIELD, {}).get('estimate_mib', job['memory_mib'])
+        eligible.append(dict(job, memory_mib=budget, disk=disk.initial(job['disk'], job['disk_basis'])))
+
+    constrained = sorted(eligible, key=lambda job: (-job['gpu_count'], job['resume']['enabled'],
+                                                     -max(_gpu_budgets(job)), job['job_id']))
+    compact = sorted(eligible, key=lambda job: (sum(_gpu_budgets(job)), job['host_memory_mib'], job['job_id']))
+    ready, short_on_resources = max((_pack_jobs(order, current, active) for order in (constrained, compact)),
+                                    key=lambda plan: (len(plan[0]), sum(gpu['memory_mib'] for item in plan[0] for gpu in item['gpus'])))
+    return dict(queue_id=queue['queue_id'], inventory_id=queue['inventory_id'], host_memory=_host_reservations(current, active), ready=ready,
+                waiting=waiting + short_on_resources)
 
 
 def _queued_recovery_source(job, request, identity):
@@ -908,7 +1149,8 @@ def _read_recovery(path, identity):
     checkpoint_fields = {'checkpoint_id', 'checkpoint_sha256'}
     queued = identity['attempt'] == 0
     if (not isinstance(value, dict)
-            or set(value) != set(identity) | hashes | checkpoint_fields | {'reason', 'runtime_seconds', 'worker_pid'}
+            or set(value) - {'authorization'} != set(identity) | hashes | checkpoint_fields | {'reason', 'runtime_seconds', 'worker_pid'}
+            or ('authorization' in value and value['authorization'] != 'upgrade')
             or any(value.get(key) != item for key, item in identity.items())
             or type(value['attempt']) is not int
             or any(not isinstance(value[key], str) or not re.fullmatch(r'[0-9a-f]{64}', value[key])
@@ -933,10 +1175,56 @@ def _recover(root, base, control, release_dir, prepare_release):
             or control['recovery_confirmed'] is not True or type(control['attempt']) is not int
             or not 0 <= control['attempt'] < 2 ** 53):
         raise ValueError('explicit recovery confirmation and the original attempt number are required')
-    job_id, number = _id(control['job_id']), control['attempt']
+    return _recover_job(root, base, _id(control['job_id']), control['attempt'], release_dir,
+                        request_identity=control['request_id'], prepare_release=prepare_release)
+
+
+def _upgrade_candidate(state, release_id):
+    if not isinstance(state, dict) or state.get('status') not in ('waiting', 'waiting_resume', 'launching'):
+        return False
+    source = state.get('worker_release_id', state.get('launch_release_id'))
+    return source is None or (isinstance(source, str) and re.fullmatch(r'[0-9a-f]{64}', source) is not None
+                              and source != release_id)
+
+
+def resume_interrupted(root, release):
+    base = _base(root)
+    access = base.stat()
+    if access.st_uid != os.geteuid() or access.st_mode & 0o077:
+        return
+    jobs = _path(base / 'jobs', root)
+    if not jobs.is_dir():
+        return
+    deadline = time.monotonic() + 2
+    for item in sorted(jobs.iterdir()):
+        try:
+            job = _path(item, jobs, directory=True)
+            state = _read(job / 'status.json')
+            if not _upgrade_candidate(state, release.name):
+                continue
+            number = 0
+            if state['status'] == 'waiting_resume':
+                number = state.get('attempt')
+                if type(number) is not int or not 1 <= number < 2 ** 53:
+                    continue
+            while True:
+                try:
+                    _recover_job(root, base, _id(job.name), number, release, upgrade=True)
+                    break
+                except _InspectionPending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(.05, remaining))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # An in-use or unverifiable job keeps its existing status and evidence.
+            continue
+
+
+def _recover_job(root, base, job_id, number, release_dir, *, request_identity=None, prepare_release=None, upgrade=False):
     job = _path(base / 'jobs' / job_id, root, directory=True)
     request, request_id = _job_request(job, job_id)
-    if control['request_id'] != request_id:
+    if not upgrade and request_identity != request_id:
         raise ValueError('recovery request identity changed')
     identity = dict(job_id=job_id, request_id=request_id, attempt=number)
     path = _recovery_file(job, number)
@@ -954,7 +1242,9 @@ def _recover(root, base, control, release_dir, prepare_release):
         if existing is not None and existing['worker_pid'] is not None:
             return _recovery_result(existing, duplicate=True)
         _check_queue(base, request)
-        _, _, proof = _recovery_source(job, request, identity)
+        state, _, proof = _recovery_source(job, request, identity)
+        if upgrade and not _upgrade_candidate(state, release_dir.name):
+            raise ValueError('job is not eligible for automatic upgrade recovery')
         if any(item['job_id'] == job_id for item in _inspection_active(base, existing=number != 0)):
             raise ValueError('job still has an active reservation lease')
         manifest = checkpoint.validate_checkpoint(job / 'checkpoints', job_id, request_id) if number else None
@@ -962,8 +1252,12 @@ def _recover(root, base, control, release_dir, prepare_release):
             raise ValueError('recovery requires a complete checkpoint from the settled attempt')
         approval = dict(proof, checkpoint_id=checkpoint.request_identity(manifest) if manifest else None,
                         checkpoint_sha256=manifest['sha256'] if manifest else None, worker_pid=None)
-        if existing is not None and approval != existing:
-            raise ValueError('recovery evidence changed since authorization')
+        if existing is not None:
+            if approval != {key: value for key, value in existing.items() if key != 'authorization'}:
+                raise ValueError('recovery evidence changed since authorization')
+            approval = existing
+        elif upgrade:
+            approval['authorization'] = 'upgrade'
         if prepare_release is not None:
             release_dir = prepare_release()
         release = _path(release_dir or Path(__file__).resolve().parent, root if release_dir else None, directory=True)
@@ -1009,7 +1303,7 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
         state = dict(job_id=job_id, queue_id=request['queue_id'], status='waiting', worker_pid=os.getpid(),
                      attempt=0, runtime_seconds=0, request_id=request_id)
         initial = _read(job / 'status.json')
-        for key in ('launch_boot_id', 'launch_monotonic_seconds'):
+        for key in ('launch_boot_id', 'launch_monotonic_seconds', 'launch_release_id'):
             if key in initial:
                 state[key] = initial[key]
         estimate = request.get(ESTIMATE_FIELD)
@@ -1055,12 +1349,15 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
     def cancelled():
         return bool(stopped or (job / 'CANCEL').exists())
 
+    def remember_admission(sample):
+        state['last_admission_sample'] = sample
+
     try:
         if approval is None or (recovery_attempt == 0 and not _path(job / 'STARTED').exists()):
             _write(job / 'STARTED', dict(pid=os.getpid()), exclusive=True)
         if approval is not None:
             _write(path, dict(approval, worker_pid=os.getpid()))
-            update(waiting, 'recovery_authorized')
+            update(waiting, 'upgrade_recovery_authorized' if approval.get('authorization') == 'upgrade' else 'recovery_authorized')
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous_signals[sig] = signal.signal(sig, lambda signum, frame: stopped.append(signum))
         while True:
@@ -1076,7 +1373,8 @@ def run_job(root, job_id, poll_interval=5, *, recovery_attempt=None, lease_fds=(
             wait_reasons = []
             allocation = dict(request, memory_mib=memory['estimate_mib']) if memory is not None else request
             try:
-                reservation = acquire(root, allocation, name, disk_demand, note_wait=wait_reasons.append)
+                reservation = acquire(root, allocation, name, disk_demand,
+                                      note_wait=wait_reasons.append, note_sample=remember_admission)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 update(waiting, 'resource_or_ledger_unavailable', detail=str(error))
                 time.sleep(poll_interval)
@@ -1283,26 +1581,15 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
                      inventory_id=inventory, allow_external=request.get('allow_external', True))
         _write(base / 'queues' / (queue['queue_id'] + '.json'), queue, exclusive=True)
         return dict(queue=queue)
+    if action == 'plan':
+        return _plan_queue(root, base, request)
     if action == 'submit':
         queue = _queue(base, request['queue_id'])
         job = validate_job(request['job'], root, queue)
         directory = _path(base / 'jobs' / job['job_id'], root)
         if directory.exists():
             raise FileExistsError('job ID already exists. Inspect it with gpu_status.')
-        if ESTIMATE_FIELD in job:
-            estimate = job[ESTIMATE_FIELD]
-            declared = estimate.get('observed_peak_mib', 0)
-            history = _historical_gpu_peak(base, job)
-            peak = max(declared, history)
-            if peak > job['memory_mib']:
-                raise ValueError('observed GPU memory peak exceeds the authorized cap')
-            source = 'authorized_cap'
-            if history and history >= declared:
-                source = 'matching_completed_jobs'
-            elif declared:
-                source = 'declared_observation'
-            job[ESTIMATE_FIELD] = dict(estimate, estimate_mib=_estimated_gpu_mib(job, peak),
-                                       basis_peak_mib=peak or None, source=source)
+        _set_submission_estimate(base, job)
         if prepare_release is not None:
             release_dir = prepare_release()
         release = _path(release_dir or Path(__file__).resolve().parent, directory=True)
@@ -1321,6 +1608,8 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
             pass
         initial = dict(job_id=job['job_id'], queue_id=queue['queue_id'], status='launching', attempt=0,
                        request_id=request_id, launch_boot_id=launch_boot_id, launch_monotonic_seconds=launch_monotonic_seconds)
+        if release.parent == base / 'releases' and re.fullmatch(r'[0-9a-f]{64}', release.name):
+            initial['launch_release_id'] = release.name
         if ESTIMATE_FIELD in job:
             initial['gpu_memory'] = dict(job[ESTIMATE_FIELD], limit_mib=job['memory_mib'], observed_peak_mib=0)
         _write(directory / 'status.json', initial, exclusive=True)

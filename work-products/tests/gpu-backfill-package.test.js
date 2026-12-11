@@ -18,7 +18,7 @@ for (const host of hosts) {
   test(`${host.name} distributes GPUBackfill inside its own plugin root`, () => {
     const pluginRoot = path.join(root, host.name);
     const manifest = readJson(path.join(pluginRoot, host.manifest));
-    assert.equal(manifest.version, '5.7.0');
+    assert.equal(manifest.version, '5.8.0');
     assert.equal(manifest.mcpServers, './.mcp.json');
     const configuration = readJson(path.join(pluginRoot, '.mcp.json'));
     assert.deepEqual(Object.keys(configuration.mcpServers), ['GPUBackfill']);
@@ -33,6 +33,8 @@ for (const host of hosts) {
       const stat = fs.lstatSync(path.join(pluginRoot, 'mcp/GPUBackfill', file));
       assert.ok(stat.isFile() && !stat.isSymbolicLink(), `${file} must be packaged as a regular file`);
     }
+    const worker = fs.readFileSync(path.join(pluginRoot, 'mcp/GPUBackfill/worker.py'), 'utf8');
+    assert.equal(/^RUNTIME_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'\r?$/m.exec(worker)?.[1], manifest.version);
   });
 }
 
@@ -45,7 +47,7 @@ test('both hosts distribute the same complete GPUBackfill runtime', () => {
       fs.readFileSync(path.join(root, 'Claude/mcp/GPUBackfill', file))
     ), `${file} differs between host packages`);
   }
-  assert.equal(readJson(path.join(root, 'Claude/.claude-plugin/marketplace.json')).plugins[0].version, '5.7.0');
+  assert.equal(readJson(path.join(root, 'Claude/.claude-plugin/marketplace.json')).plugins[0].version, '5.8.0');
 });
 
 test('source validation ignores generated runtimes while still rejecting forbidden product entries', () => {

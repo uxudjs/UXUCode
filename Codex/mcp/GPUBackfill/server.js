@@ -3,12 +3,12 @@
 
 const { invoke } = require('./transport');
 
-const VERSION = '5.7.0';
+const VERSION = '5.8.0';
 const PROTOCOL_VERSION = '2025-11-25';
 const MAX_FRAME = 1024 * 1024;
 const STOP_PROTOCOL = 'checkpoint_exit_75';
 const resumeRequired = 'Shared jobs require verified resume.stop_protocol="checkpoint_exit_75". Use resume.enabled=false to explicitly request an exclusive idle GPU.';
-const instructions = 'GPUBackfill runs authorized jobs on Linux NVIDIA GPUs via local execution or SSH, sharing by default within approved capacity. First call gpu_probe, show the GPU inventory, and ask the user to choose specific cards or all listed cards. Never select cards for the user. Only after their answer call gpu_create_queue with explicit UUIDs, inventory_id and selection_confirmed=true. ' + resumeRequired + ' Multi-GPU requires existing memory-sharding support and explicit compatible GPU models. Updates never authorize training. Use one coordination root per server. Obtain the server, project root, existing absolute Python interpreter, task command and budgets from the user or their authorized project contract. Verify that the task handles STOP, saves complete state, and exits 75 before declaring the protocol. Closing the controller leaves detached workers running. Check status and recovery evidence after a worker or host failure.';
+const instructions = 'GPUBackfill runs authorized jobs on Linux NVIDIA GPUs via local execution or SSH, sharing by default within approved capacity. First call gpu_probe, show the GPU inventory, and ask the user to choose specific cards or all listed cards. Never select cards for the user. Only after their answer call gpu_create_queue with explicit UUIDs, inventory_id and selection_confirmed=true. For multiple jobs, confirm which can run together, their dependencies, write paths and budgets with the user or their authorized project contract. Use gpu_plan, then submit authorized ready jobs with gpu_submit. Replan dependent jobs after their prerequisites complete. ' + resumeRequired + ' Multi-GPU requires existing memory-sharding support and explicit compatible GPU models. Calls to an existing project synchronize its runtime and may continue verified jobs under their original authorization. Use one coordination root per server. Obtain the server, project root, existing absolute Python interpreter, task command and budgets from the user or their authorized project contract. Verify that the task handles STOP, saves complete state, and exits 75 before declaring the protocol. Closing the controller leaves detached workers running. Check status and recovery evidence after a worker or host failure.';
 
 const text = { type: 'string', minLength: 1, maxLength: 8192, pattern: '^[^\u0000]+$' };
 const identifier = { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' };
@@ -39,22 +39,24 @@ const job = object({
     growth_mib: nonnegative, checkpoint_mib: nonnegative, safety_mib: nonnegative },
   ['paths', 'growth_mib', 'checkpoint_mib', 'safety_mib'])
 }, ['job_id', 'command', 'cwd', 'memory_mib', 'host_memory_mib', 'max_runtime_seconds', 'resume', 'disk']);
+const plannedJob = object({ job, depends_on: { type: 'array', items: identifier, maxItems: 32, uniqueItems: true } }, ['job', 'depends_on']);
 
 const definitions = [
-  ['gpu_probe', 'probe', 'Read-only: list all visible NVIDIA GPUs and inventory_id on the specified Linux host. Show this inventory and ask the user which cards to select before creating a queue. This does not upload scripts.', {}, [], true],
-  ['gpu_prepare', 'prepare', 'Upload and verify the bundled Linux worker in the selected project, using immutable releases and an atomic active-version pointer. Does not start jobs or restart existing workers.', {}, [], false],
-  ['gpu_create_queue', 'create_queue', 'After the user chooses cards, persist a queue bound to their exact GPU UUID set and current inventory_id. Expands neither all-cards nor new hardware automatically. External-task sharing defaults to true. Prepares the bundled worker if needed.', { queue_id: identifier, gpu_uuids: { type: 'array', items: text, minItems: 1, uniqueItems: true }, inventory_id: text, selection_confirmed: { const: true }, allow_external: { type: 'boolean', default: true } }, ['queue_id', 'gpu_uuids', 'inventory_id', 'selection_confirmed'], false],
-  ['gpu_submit', 'submit', 'Submit an authorized argv command with time, GPU, host memory and task-specific disk budgets. Starts a detached Linux worker. ' + resumeRequired + ' Shared retries require a worker STOP, a complete checkpoint from that attempt, a clean exit 75 and remaining budgets. Homogeneous single-GPU queues support memory_estimate with a workload key and measured process-group peak or verified history, within memory_mib. A measurement trial requires its own authorized command and budgets. Managed write paths are exclusive directories on the same supported filesystem. Adapted tasks use disk.DiskBudget.reserve before extra writes and exact allocated-file receipts to reduce growth reservations. Multi-GPU requires existing sharding and explicit compatible models.', { queue_id: identifier, job }, ['queue_id', 'job'], false],
-  ['gpu_status', 'status', 'Read-only: inspect persistent jobs/queue state. Optional queue_id and job_id filter results. Never restarts or adopts abandoned workers.', { queue_id: identifier, job_id: identifier }, [], true],
-  ['gpu_recover', 'recover', 'After explicit user approval, recover the original job using its request ID and attempt from gpu_status. Use attempt 0 only for a verifiably unstarted submission. A positive attempt requires verified STOP, exit 75 and a checkpoint. Recovery rechecks leases, evidence and remaining budgets before launching and deduplicates repeat confirmations.', { job_id: identifier, request_id: { type: 'string', pattern: '^[a-f0-9]{64}$' }, attempt: nonnegative, recovery_confirmed: { const: true } }, ['job_id', 'request_id', 'attempt', 'recovery_confirmed'], false],
-  ['gpu_cancel', 'cancel', 'Cancel only the specified GPUBackfill job. A running task receives its own STOP request and may be terminated after its grace period. Never signals external processes and never restarts a cancelled job.', { job_id: identifier }, ['job_id'], false],
-  ['gpu_queue_control', 'queue_control', 'Pause or resume admission for an existing queue. Running jobs continue; paused queues start no further attempts until resumed.', { queue_id: identifier, paused: { type: 'boolean' } }, ['queue_id', 'paused'], false]
+  ['gpu_probe', 'probe', 'List all visible NVIDIA GPUs and inventory_id on the specified Linux host. Show this inventory and ask the user which cards to select before creating a queue. For an existing deployment, this synchronizes the runtime and can continue previously authorized jobs with verified recovery evidence.', {}, []],
+  ['gpu_prepare', 'prepare', 'Upload and verify the bundled Linux worker in the selected project, using immutable releases and an atomic active-version pointer. Does not start jobs or restart existing workers.', {}, []],
+  ['gpu_create_queue', 'create_queue', 'After the user chooses cards, persist a queue bound to their exact GPU UUID set and current inventory_id. Expands neither all-cards nor new hardware automatically. External-task sharing defaults to true. Prepares the bundled worker if needed.', { queue_id: identifier, gpu_uuids: { type: 'array', items: text, minItems: 1, uniqueItems: true }, inventory_id: text, selection_confirmed: { const: true }, allow_external: { type: 'boolean', default: true } }, ['queue_id', 'gpu_uuids', 'inventory_id', 'selection_confirmed']],
+  ['gpu_plan', 'plan', 'Plan concurrent admission for proposed new jobs on a confirmed queue using current GPU, host memory, disk, dependencies and reservations. Supply depends_on for each job, empty for independent jobs. Returns suggested ready placements and reasons to wait. Use gpu_submit for each authorized ready job.', { queue_id: identifier, jobs: { type: 'array', items: plannedJob, minItems: 1, maxItems: 32 } }, ['queue_id', 'jobs']],
+  ['gpu_submit', 'submit', 'Submit an authorized argv command with time, GPU, host memory and task-specific disk budgets. Starts a detached Linux worker. ' + resumeRequired + ' Shared retries require a worker STOP, a complete checkpoint from that attempt, a clean exit 75 and remaining budgets. Homogeneous single-GPU queues support memory_estimate with a workload key and measured process-group peak or verified history, within memory_mib. A measurement trial requires its own authorized command and budgets. Managed write paths are exclusive directories on the same supported filesystem. Adapted tasks use disk.DiskBudget.reserve before extra writes and exact allocated-file receipts to reduce growth reservations. Multi-GPU requires existing sharding and explicit compatible models.', { queue_id: identifier, job }, ['queue_id', 'job']],
+  ['gpu_status', 'status', 'Inspect persisted jobs, queues and the active release. On an existing deployment, synchronize the runtime and continue provably unstarted or safely checkpointed older jobs within their original authorization. Optional queue_id and job_id filter results.', { queue_id: identifier, job_id: identifier }, []],
+  ['gpu_recover', 'recover', 'After explicit user approval, recover the original job using its request ID and attempt from gpu_status. Use attempt 0 only for a verifiably unstarted submission. A positive attempt requires verified STOP, exit 75 and a checkpoint. Recovery rechecks leases, evidence and remaining budgets before launching and deduplicates repeat confirmations.', { job_id: identifier, request_id: { type: 'string', pattern: '^[a-f0-9]{64}$' }, attempt: nonnegative, recovery_confirmed: { const: true } }, ['job_id', 'request_id', 'attempt', 'recovery_confirmed']],
+  ['gpu_cancel', 'cancel', 'Cancel only the specified GPUBackfill job. A running task receives its own STOP request and may be terminated after its grace period. Never signals external processes and never restarts a cancelled job.', { job_id: identifier }, ['job_id']],
+  ['gpu_queue_control', 'queue_control', 'Pause or resume admission for an existing queue. Running jobs continue; paused queues start no further attempts until resumed.', { queue_id: identifier, paused: { type: 'boolean' } }, ['queue_id', 'paused']]
 ];
-const tools = definitions.map(([name, action, description, properties, required, readOnly]) => ({
+const tools = definitions.map(([name, action, description, properties, required]) => ({
   name,
   description,
   inputSchema: object({ target, ...properties }, ['target', ...required]),
-  annotations: { title: name, readOnlyHint: readOnly, destructiveHint: action === 'cancel', idempotentHint: action !== 'submit', openWorldHint: true }
+  annotations: { title: name, readOnlyHint: false, destructiveHint: action === 'cancel', idempotentHint: action !== 'submit', openWorldHint: true }
 }));
 
 function validate(schema, value, location = 'arguments') {
@@ -111,9 +113,9 @@ function createHandler(execute = invoke) {
     if (index < 0) return error(-32602, 'Unknown GPUBackfill tool');
     const args = message.params.arguments || {};
     const action = definitions[index][1];
-    const resume = args.job?.resume;
-    if (action === 'submit' && args.job && (resume?.enabled === false
-      ? Object.hasOwn(resume, 'stop_protocol') : resume?.stop_protocol !== STOP_PROTOCOL)) {
+    const jobs = action === 'submit' ? [args.job] : action === 'plan' && Array.isArray(args.jobs) ? args.jobs.map(item => item?.job) : [];
+    if (jobs.some(job => job && (job.resume?.enabled === false
+      ? Object.hasOwn(job.resume, 'stop_protocol') : job.resume?.stop_protocol !== STOP_PROTOCOL))) {
       return error(-32602, resumeRequired);
     }
     try { validate(tools[index].inputSchema, args); } catch (failure) { return error(-32602, failure.message); }

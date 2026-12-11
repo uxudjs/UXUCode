@@ -106,13 +106,15 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 插件内置本地 stdio MCP，不新增公开命令。客户端使用已有 Node.js 20+ 和 OpenSSH；执行端为 Linux + NVIDIA，使用用户指定的现存绝对 Python 3.8+ 解释器，仅用标准库，不安装依赖。每次调用传入 `target: {host?, root, python}`：`host` 是已配置的 SSH 目标，省略时为 Linux 本机；`root` 是现存绝对项目目录，`python` 是解释器绝对路径。保留 SSH 主机密钥校验。OpenClaw 不接入此 MCP。
 
-先让 AI 调用 `gpu_probe` 只读列出全部 GPU 的序号、UUID、型号、总/空闲显存、利用率和进程，再询问你选择若干卡或全选。AI 不能默选；全选固定为你看到的 UUID 集合。确认后才用 `gpu_create_queue` 提交所选 `gpu_uuids`、`inventory_id` 和 `selection_confirmed: true`；硬件清单变化需重新选择，忙卡可选但资源不足时等待。相同 GPU 的队列使用同一服务器协调根。
+先让 AI 调用 `gpu_probe` 列出全部 GPU 的序号、UUID、型号、总/空闲显存、利用率和进程，再询问你选择若干卡或全选。AI 不能默选；全选固定为你看到的 UUID 集合。确认后才用 `gpu_create_queue` 提交所选 `gpu_uuids`、`inventory_id` 和 `selection_confirmed: true`；硬件清单变化需重新选择，忙卡可选但资源不足时等待。相同 GPU 的队列使用同一服务器协调根。
 
-创建队列、提交任务、授权恢复或显式 `gpu_prepare` 会在该项目根内准备 `.gpubackfill/`，上传并校验固定脚本，以独立版本目录和原子切换更新。`gpu_probe`、`gpu_status` 零写入；取消和暂停操作不安装脚本。插件更新只交付 MCP，宿主重载且允许启用后才可发现工具，不启动任务。已运行 worker 固定使用原版本，其他调度器继续管理其原有任务。
+宿主加载新版 MCP 后，下次调用已有项目时验证并原子切换该项目 `.gpubackfill/` 的发行版本。已运行的 worker 继续使用原版本。`gpu_status` 或 `gpu_probe` 可自动接回原生私有协调根中已获授权的旧版本作业，前提是能证明目标从未启动，或具备匹配的 STOP、退出码 75、同次检查点与剩余预算。尚未部署的项目仍可只读探测。`gpu_prepare` 用于单独准备发行。
 
 用 `gpu_submit` 提交 `queue_id`、`job_id`、参数数组 `command`、`cwd`、`memory_mib`、`host_memory_mib`、`max_runtime_seconds`、`resume` 和 `disk`。默认在所选 GPU 的核准额度内共享。命令完成 STOP、完整断点和退出码 75 的验证后，声明 `resume.stop_protocol: checkpoint_exit_75`。需要空卡独占时，明示 `resume.enabled: false`。缺少选择或共享协议会在提交阶段拒绝。队列的 `allow_external: false` 将共享限制为受协调的作业。多卡要求已有显存切分、声明卡数、逐卡额度和兼容型号。
 
-`gpu_status` 提供原 `job_id`、`request_id`、`attempt`、停止和退出回执及 `worker_release_id`。经明确授权后，同次主机启动中可证明目标从未启动的提交，用 `gpu_recover` 的 `attempt: 0` 接回。非零尝试要求匹配的 STOP、退出码 75、同次断点及剩余预算。符合条件的旧版资源停止仍可走既有授权路径。重发确认返回原恢复回执。未知中断和真正超额须核查。已启用的发行以 `gpu_prepare` 回执为准。
+多项任务先与 AI 核对依赖、共用输出和各自的资源预算。使用已确认的 `queue_id` 调用 `gpu_plan`，每项提交 `job` 和 `depends_on`，独立任务填 `[]`。`ready` 给出当前建议一起提交的组合、GPU 和准入显存，`waiting` 给出等待原因。先在原授权内提交 `ready` 作业。只缺资源的独立作业可在首批运行后排队，由 worker 填补释放的空档。有依赖的作业在前置任务成功后重新规划。实际启动前重新检查资源和租约。
+
+`gpu_status` 的 `active_release_id` 表示服务器项目的当前发行，`worker_release_id` 表示各 worker 实际使用的发行。也可查询原 `job_id`、`request_id`、`attempt`、停止与退出回执。需要人工确认时，有证据的未启动提交可在授权后用 `gpu_recover` 的 `attempt: 0` 接回。部分旧版资源停止须人工确认匹配的 STOP、退出码 75、同次断点和剩余时间。重发确认返回原恢复回执。未知中断和真正超额须核查。
 
 可选 `job.gpu_memory_pool_mib_per_gpu` 按分配顺序指定每卡正整数 MiB，各卡上限为声明峰值。单卡提供一项。准入后，配合的训练程序从 `GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU` 读取 JSON 数组，在原进程内预热并重用分配。实际使用量计入原预留，共享租约账本沿用现有格式。
 
@@ -131,7 +133,7 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 动态适配从 `GPU_BACKFILL_HELPER_DIR` 加载 `disk.py`，使用 `DiskBudget.from_environment().reserve(growth_mib, checkpoint_mib, {"step": n, "files": [绝对输出文件路径]})` 等待确认后再做超出旧额度的写入。`files` 提供仍存在的累计兑现输出凭据；只按核实的实际分配块减额，稀疏长度、硬链接和外部文件不抵扣。检查点 helper 在写新载荷前核对并申请所需保存额度；拒绝/超时不能继续该次写入，适配器须处理拒绝并沿 STOP 协议保存让路。保存额度缺少更小未来状态的证明时不减额。未接运行报告的任务按自身声明峰值预留，不能声称自动缩减。状态显示有效分项、依据概要、序号及空闲/总预留；5.2.0 使用新状态版本，旧字段/旧协调根明确拒绝，升级须另行核验全部 consumer 和完整断点后交接，不热改或收养旧 worker。
 
-主机内存准入核算已批准的 RAM 预留。新作业执行中从 `/proc` 汇总目标进程组的比例常驻内存（PSS），实际超出作业上限时停止。一般的 `MemAvailable` 波动只影响新准入。可用 RAM 耗尽或持续 15 秒低于 256 MiB 时，记录独立的整机紧迫停止原因。`last_host_sample` 可供核查。强制退出和前次尝试的断点不能触发自动重试。
+主机 RAM 准入用 `MemAvailable` 核算新任务额度、现有租约未使用的预留和 256 MiB 紧急下限。只有与租约及 PID 启动身份匹配的进程组首进程，且两次采样均确认的常驻匿名内存才抵扣预留。旧 worker、文件映射及无法验证的用量按原额度保留。`gpu_plan.host_memory` 和 `last_admission_sample.host_memory` 可核对准入计账。运行中按进程组的比例常驻内存（PSS）核查硬上限，`last_host_sample` 记录实测。可用 RAM 耗尽或持续 15 秒低于 256 MiB 时，走独立的紧迫停止流程。强制退出和前次尝试的断点不能触发自动重试。
 
 支持恢复的任务需通过 STOP 文件、checkpoint 目录、请求/attempt 身份及 resume 路径协作；完整保存后以退出码 75 让路。多卡任务自行保证全部 rank 一致保存，内容完整性校验不证明训练状态语义完整。`gpu_status` 查询状态，`gpu_cancel` 只取消自己的指定任务，`gpu_queue_control` 暂停/恢复队列；暂停阻止新启动，外部任务不被停止。队列、日志和断点持久化，关闭聊天或 SSH 断连后继续后台执行；worker 被硬杀或服务器重启后需核验，不静默从零重训。
 
