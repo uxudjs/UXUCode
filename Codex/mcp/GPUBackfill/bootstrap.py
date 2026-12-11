@@ -12,7 +12,7 @@ import types
 import uuid
 
 FILES = ("checkpoint.py", "disk.py", "worker.py")
-ACTIONS = ("probe", "prepare", "create_queue", "submit", "status", "cancel", "queue_control")
+ACTIONS = ("probe", "prepare", "create_queue", "submit", "recover", "status", "cancel", "queue_control")
 PRODUCT = {"product": "GPUBackfill", "state_version": 2}
 
 
@@ -171,6 +171,9 @@ def main(envelope):
     if not isinstance(root_value, str) or root_value == "/" or os.path.normpath(root_value) != root_value:
         raise ValueError("Invalid project root")
     root = safe_path(root_value, "directory")
+    if request["action"] == "recover":
+        worker = load_worker(files, None)
+        return worker.dispatch(request, prepare_release=lambda: ensure_release(root, files, release_id)[0])
     release = None
     if request["action"] in ("prepare", "create_queue", "submit"):
         release, updated = ensure_release(root, files, release_id)

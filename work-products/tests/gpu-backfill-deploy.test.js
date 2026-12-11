@@ -287,6 +287,7 @@ test('real Linux workers survive control disconnect and stay pinned across relea
       : spawn(command, args, { ...options, env: { ...process.env, PATH: mockPath } });
   };
   let files = transport.loadBundle();
+  const initialFiles = files;
   const call = request => transport.invoke(selected, request, { platform: 'linux', spawn: mockedSpawn, files });
   const terminal = new Set(['completed', 'failed', 'cancelled', 'needs_verification']);
   const jobs = [];
@@ -301,12 +302,13 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     } while (Date.now() < deadline);
     throw new Error('Worker did not reach expected state: ' + JSON.stringify(value));
   }
-  const stopAware = 'import os,time; from pathlib import Path; stop=Path(os.environ["GPU_BACKFILL_STOP_FILE"]); end=time.monotonic()+30\nwhile time.monotonic()<end and not stop.exists(): time.sleep(0.05)\n';
+  const stopSetup = 'import os,time; from pathlib import Path; stop=Path(os.environ["GPU_BACKFILL_STOP_FILE"]); end=time.monotonic()+70\n';
+  const stopAware = stopSetup + 'while time.monotonic()<end and not stop.exists(): time.sleep(0.05)\n';
   function job(jobId, code) {
     fs.mkdirSync(path.join(item.directory, jobId + '-output'), { recursive: true });
     return { job_id: jobId, cwd: item.root, command: [interpreter, '-I', '-B', '-c', code], memory_mib: 512,
       disk: { paths: [linuxPath(path.join(item.directory, jobId + '-output'))], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 },
-      max_runtime_seconds: 45, resume: { enabled: false, grace_seconds: 1, max_restarts: 0 } };
+      max_runtime_seconds: 90, resume: { enabled: false, grace_seconds: 1, max_restarts: 0 } };
   }
   try {
     const probe = await call({ action: 'probe' });
@@ -345,24 +347,36 @@ test('real Linux workers survive control disconnect and stay pinned across relea
     assert.equal(command.status, 0, command.stderr);
     assert.equal(JSON.parse(command.stdout)[2], path.posix.join(initial.release_dir, 'worker.py'));
     context.diagnostic(`current=${upgraded.release_id}, running worker ${pinned.worker_pid} pinned to ${initial.release_id}`);
+    const kept = await waitFor('keep-running', value => terminal.has(value.status));
+    assert.equal(kept.status, 'completed', JSON.stringify(kept));
+    assert.equal(fs.readFileSync(path.join(item.directory, 'completed-marker'), 'utf8'), 'done');
+    await call({ action: 'queue_control', queue_id: 'integration', paused: true });
+    const recordRelease = stopSetup + 'import json; ' +
+      'Path("resumed-marker").write_text(json.dumps([os.environ["GPU_BACKFILL_HELPER_DIR"], ' +
+      'json.loads(os.environ["GPU_BACKFILL_GPU_MEMORY_POOL_MIB_PER_GPU"])]))\n' +
+      'finish=Path("finish-pool")\nwhile time.monotonic()<end and not stop.exists() and not finish.exists(): time.sleep(0.05)\n';
+    await call({ action: 'submit', queue_id: 'integration',
+      job: { ...job('paused', recordRelease), gpu_memory_pool_mib_per_gpu: [438] } });
+    jobs.push('paused');
+    await waitFor('paused', value => value.status === 'waiting');
+    assert.equal(fs.existsSync(path.join(item.directory, 'resumed-marker')), false);
+    await call({ action: 'queue_control', queue_id: 'integration', paused: false });
+    const marker = path.join(item.directory, 'resumed-marker');
+    await waitFor('paused', value => value.status === 'running' && fs.existsSync(marker));
+    const fromOldRelease = await transport.invoke(selected, { action: 'status', job_id: 'paused' },
+      { platform: 'linux', spawn: mockedSpawn, files: initialFiles });
+    assert.equal(fromOldRelease.jobs[0].status, 'running');
+    assert.equal(fromOldRelease.jobs[0].disk.effective.total_mib, 11);
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), [upgraded.release_dir, [438]]);
+    assert.equal((await waitFor('cancel-me', value => value.status === 'running')).worker_pid, pinned.worker_pid);
+    fs.writeFileSync(path.join(item.directory, 'finish-pool'), '');
+    const resumed = await waitFor('paused', value => terminal.has(value.status));
+    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
     await call({ action: 'cancel', job_id: 'cancel-me' });
     const cancelled = await waitFor('cancel-me', value => terminal.has(value.status));
     assert.equal(cancelled.status, 'cancelled');
     assert.equal(cancelled.worker_pid, pinned.worker_pid);
     assert.equal(cancelled.last_attempt.reason, 'cancelled');
-    const kept = await waitFor('keep-running', value => terminal.has(value.status));
-    assert.equal(kept.status, 'completed', JSON.stringify(kept));
-    assert.equal(fs.readFileSync(path.join(item.directory, 'completed-marker'), 'utf8'), 'done');
-    await call({ action: 'queue_control', queue_id: 'integration', paused: true });
-    const recordRelease = 'import os; from pathlib import Path; Path("resumed-marker").write_text(os.environ["GPU_BACKFILL_HELPER_DIR"])';
-    await call({ action: 'submit', queue_id: 'integration', job: job('paused', recordRelease) });
-    jobs.push('paused');
-    await waitFor('paused', value => value.status === 'waiting');
-    assert.equal(fs.existsSync(path.join(item.directory, 'resumed-marker')), false);
-    await call({ action: 'queue_control', queue_id: 'integration', paused: false });
-    const resumed = await waitFor('paused', value => terminal.has(value.status));
-    assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
-    assert.equal(fs.readFileSync(path.join(item.directory, 'resumed-marker'), 'utf8'), upgraded.release_dir);
   } finally {
     for (const id of jobs) {
       await call({ action: 'cancel', job_id: id }).catch(() => {});

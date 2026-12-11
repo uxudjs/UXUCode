@@ -22,7 +22,7 @@ test('stdio exposes GPUBackfill tools with explicit GPU selection and error resu
   assert.equal(byId.get(1).result.serverInfo.name, 'GPUBackfill');
   assert.equal(byId.get(1).result.serverInfo.version, require('../../Codex/.codex-plugin/plugin.json').version);
   assert.match(byId.get(1).result.instructions, /ask.*user/i);
-  assert.deepEqual(byId.get(2).result.tools.map((tool) => tool.name).sort(), ['gpu_probe', 'gpu_prepare', 'gpu_create_queue', 'gpu_submit', 'gpu_status', 'gpu_cancel', 'gpu_queue_control'].sort());
+  assert.deepEqual(byId.get(2).result.tools.map((tool) => tool.name).sort(), ['gpu_probe', 'gpu_prepare', 'gpu_create_queue', 'gpu_submit', 'gpu_status', 'gpu_recover', 'gpu_cancel', 'gpu_queue_control'].sort());
   assert.equal(byId.get(3).error.code, -32602);
   assert.match(byId.get(3).error.message, /selection_confirmed/);
   assert.equal(byId.get(4).result.isError, true);
@@ -43,10 +43,31 @@ test('schema validates nested budgets before any target execution', async () => 
   assert.equal((await invoke({ ...base, job: { ...base.job, memory_mib: true } })).error.code, -32602);
   assert.equal((await invoke({ ...base, job: { ...base.job, multi_gpu: { sharding_supported: false, gpu_count: 2, memory_mib_per_gpu: [2048, 2048], compatible_models: ['NVIDIA A100'] } } })).error.code, -32602);
   assert.equal((await invoke({ ...base, job: { ...base.job, extra: 'ignored?' } })).error.code, -32602);
+  assert.equal((await invoke({ ...base, job: { ...base.job, gpu_memory_pool_mib_per_gpu: [0] } })).error.code, -32602);
   assert.equal(calls, 0);
-  const good = await invoke(base);
+  const good = await invoke({ ...base, job: { ...base.job, gpu_memory_pool_mib_per_gpu: [438] } });
   assert.equal(good.result.structuredContent.action, 'submit');
+  assert.deepEqual(good.result.structuredContent.job.gpu_memory_pool_mib_per_gpu, [438]);
   assert.equal(calls, 1);
+});
+
+test('recovery requires explicit approval of the original request and settled attempt', async () => {
+  const { createHandler } = require(entry);
+  const calls = [];
+  const handle = createHandler(async (_target, request) => { calls.push(request); return request; });
+  await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+  const control = { target: { root: '/project', python: '/env/bin/python' }, job_id: 'job',
+    request_id: 'f'.repeat(64), attempt: 1, recovery_confirmed: true };
+  const recover = (args) => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'gpu_recover', arguments: args } });
+  for (const change of [{ recovery_confirmed: false }, { request_id: 'another' }, { attempt: 0 }, { max_restarts: 1 }]) {
+    assert.equal((await recover({ ...control, ...change })).error.code, -32602);
+  }
+  assert.equal(calls.length, 0);
+  const result = await recover(control);
+  assert.equal(result.result.isError, false);
+  assert.deepEqual(calls, [{ action: 'recover', job_id: 'job', request_id: control.request_id,
+    attempt: 1, recovery_confirmed: true }]);
 });
 
 for (const [label, models] of [['missing', undefined], ['empty', []], ['duplicate', ['NVIDIA A100', 'NVIDIA A100']]]) {

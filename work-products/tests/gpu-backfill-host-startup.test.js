@@ -81,7 +81,7 @@ test('native Codex loads the installed GPUBackfill manifest and discovers its to
     assert.equal(gpu.serverInfo.version, receipt.version);
     assert.deepEqual(Object.keys(gpu.tools).sort(), [
       'gpu_cancel', 'gpu_create_queue', 'gpu_prepare', 'gpu_probe',
-      'gpu_queue_control', 'gpu_status', 'gpu_submit'
+      'gpu_queue_control', 'gpu_recover', 'gpu_status', 'gpu_submit'
     ]);
   } finally {
     for (const request of pending.values()) clearTimeout(request.timer);

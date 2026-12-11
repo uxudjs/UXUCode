@@ -948,8 +948,8 @@ test('audit and performance guidance stays ecosystem-neutral and evidence-gated'
   assert.match(notices, /Excluded from adoption:/);
 });
 
-test('release metadata and maintenance workflows enforce the 5.4.2 version contract', () => {
-  const expectedVersion = '5.4.2';
+test('release metadata and maintenance workflows enforce the 5.5.0 version contract', () => {
+  const expectedVersion = '5.5.0';
   const claudeManifest = JSON.parse(
     fs.readFileSync(path.join(root, 'Claude', '.claude-plugin', 'plugin.json'), 'utf8')
   );
