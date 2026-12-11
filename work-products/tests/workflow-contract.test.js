@@ -948,8 +948,8 @@ test('audit and performance guidance stays ecosystem-neutral and evidence-gated'
   assert.match(notices, /Excluded from adoption:/);
 });
 
-test('release metadata and maintenance workflows enforce the 5.4.1 version contract', () => {
-  const expectedVersion = '5.4.1';
+test('release metadata and maintenance workflows enforce the 5.4.2 version contract', () => {
+  const expectedVersion = '5.4.2';
   const claudeManifest = JSON.parse(
     fs.readFileSync(path.join(root, 'Claude', '.claude-plugin', 'plugin.json'), 'utf8')
   );
@@ -964,6 +964,8 @@ test('release metadata and maintenance workflows enforce the 5.4.1 version contr
   assert.equal(claudeMarketplace.plugins[0].version, expectedVersion);
   assert.equal(codexManifest.version, expectedVersion);
 
+  const spec = fs.readFileSync(path.join(root, 'work-products', 'SPEC.md'), 'utf8');
+  assert.ok(spec.includes(`当前目标候选版本为 \`${expectedVersion}\``));
   const todo = fs.readFileSync(path.join(root, 'work-products', 'todo.md'), 'utf8');
   assert.ok(todo.includes(`当前候选版本：\`${expectedVersion}\``));
 

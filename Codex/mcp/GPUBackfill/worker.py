@@ -20,11 +20,16 @@ import disk
 
 MARGIN_MIB = 1024
 STARTUP_TIMEOUT_SECONDS = 60
+PRESSURE_INSPECTION_TIMEOUT_SECONDS = 120
 PRODUCT = {'product': 'GPUBackfill', 'state_version': 2}
 TERMINAL = {'completed', 'failed', 'cancelled', 'needs_verification'}
 STORAGE_CHANGED = {'disk_filesystem_changed', 'disk_write_directory_changed'}
 JOB_FIELDS = {'job_id', 'command', 'cwd', 'memory_mib', 'max_runtime_seconds',
               'resume', 'multi_gpu', 'host_memory_mib', 'disk'}
+
+
+class _InspectionPending(ValueError):
+    """The current sample cannot verify pressure across a concurrent change."""
 
 
 def _id(value):
@@ -330,8 +335,10 @@ def _usage(card, reservations, allow_external):
             raise ValueError('GPU process memory exceeds sampled device usage')
         try:
             group = os.getpgid(pid)
-        except OSError:
-            raise ValueError('GPU process changed or cannot be attributed')
+        except ProcessLookupError as error:
+            raise _InspectionPending('GPU process exited during inspection') from error
+        except OSError as error:
+            raise ValueError('GPU process changed or cannot be attributed') from error
         matches = [r for r in reservations if r['pgid'] == group
                    and any(g['uuid'] == card['uuid'] for g in r['gpus'])]
         if not matches:
@@ -476,6 +483,14 @@ def acquire(root, request, attempt, disk_state=None, *, note_wait=None):
         gate.close()
 
 
+def _inspection_active(base):
+    gate = _lock(base / 'locks/admission.lock', shared=True, existing=True)
+    if gate is None:
+        raise _InspectionPending('admission gate busy during inspection')
+    with gate:
+        return _active(base)
+
+
 def _pressure(root, request, reservation):
     effective_disk = reservation.record['disk']
     if disk.filesystem(root) != effective_disk['filesystem']:
@@ -486,10 +501,13 @@ def _pressure(root, request, reservation):
         return 'disk_write_directory_changed'
     if directories != reservation.write_directories:
         return 'disk_write_directory_changed'
+    # Lease release can cross telemetry even when ledger writes are serialized.
+    active = _inspection_active(reservation.base)
     sample = snapshot(root)
     if _inventory(sample['gpus']) != request['inventory_id']:
         return 'hardware_inventory_changed'
-    active = _active(reservation.base)
+    if _inspection_active(reservation.base) != active:
+        raise _InspectionPending('reservation ledger changed during inspection')
     if not any(r['reservation_id'] == reservation.record['reservation_id'] for r in active):
         return 'reservation_missing'
     if _number(sample['host_memory_mib']) < sum(r['host_memory_mib'] for r in active):
@@ -718,6 +736,7 @@ def run_job(root, job_id, poll_interval=5):
             stop_at = term_at = None
             reason = None
             next_sample = time.monotonic() + poll_interval
+            inspection_pending_since = None
             while child.poll() is None:
                 now = time.monotonic()
                 elapsed = runtime + now - start
@@ -738,11 +757,16 @@ def run_job(root, job_id, poll_interval=5):
                         reason = 'disk_update_unavailable: ' + str(error)
                 if reason is None and now >= next_sample:
                     try:
-                        pressure = _pressure(root, request, reservation)
+                        reason = _pressure(root, request, reservation)
+                    except _InspectionPending as error:
+                        if inspection_pending_since is None:
+                            inspection_pending_since = now
+                        if time.monotonic() - inspection_pending_since >= PRESSURE_INSPECTION_TIMEOUT_SECONDS:
+                            reason = 'resource_or_ledger_unavailable: ' + str(error)
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        pressure = 'resource_or_ledger_unavailable: ' + str(error)
-                    if pressure:
-                        reason = pressure
+                        reason = 'resource_or_ledger_unavailable: ' + str(error)
+                    else:
+                        inspection_pending_since = None
                     next_sample = now + poll_interval
                 if reason and stop_at is None:
                     _write(stop_file, dict(reason=reason), exclusive=not stop_file.exists())

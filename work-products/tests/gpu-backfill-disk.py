@@ -211,6 +211,22 @@ class DiskTests(unittest.TestCase):
                 self.addCleanup(item.close)
         self.assertEqual(sum(item is not None for item in results), 1)
 
+    def test_shared_inspection_gate_blocks_admission_and_disk_budget_writes(self):
+        request, reservation = self.reserve()
+        attempt = self.attempt(request, reservation)
+        other = self.request('other')
+        waits = []
+        gate = reservation.base / 'locks/admission.lock'
+        with worker._lock(gate, shared=True, existing=True):
+            self.assertIsNone(worker.acquire(self.root, other, 'attempt-0001', note_wait=waits.append))
+            self.assertIsNone(self.report(request, reservation, attempt, growth=9))
+            self.assertEqual(worker._read(reservation.path)['disk']['sequence'], 0)
+            self.assertEqual(worker._read(attempt / 'disk-response.json')['sequence'], 0)
+        self.assertEqual(waits, ['admission_gate_busy'])
+        self.assertIsNone(worker._disk_update(self.root, request, reservation, attempt))
+        self.assertEqual(worker._read(reservation.path)['disk']['sequence'], 1)
+        self.assertEqual(worker._read(attempt / 'disk-response.json')['sequence'], 1)
+
     def test_increase_rechecks_all_active_reservations(self):
         request, reservation = self.reserve()
         path = self.attempt(request, reservation)

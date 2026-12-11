@@ -372,6 +372,152 @@ sys.exit(75)
         self.assertEqual((status['status'], status['attempt']), ('needs_verification', 1))
         self.assertEqual(status['last_attempt']['returncode'], 75)
 
+    def run_pressure_case(self, inspect):
+        script = '''
+import os
+from pathlib import Path
+import sys
+import time
+
+stop = Path(os.environ['GPU_BACKFILL_STOP_FILE'])
+for _ in range(500):
+    if stop.exists():
+        sys.exit(75)
+    if Path('inspection-complete').exists():
+        sys.exit(0)
+    time.sleep(0.01)
+sys.exit(1)
+'''
+        self.submit(self.request(command=[sys.executable, '-c', script], max_runtime_seconds=None,
+                                 resume={'enabled': True, 'max_restarts': 0, 'grace_seconds': 1}))
+        with mock.patch.object(worker, '_pressure', side_effect=inspect):
+            worker.run_job(self.root, 'job', poll_interval=0.02)
+        return worker._read(self.root / '.gpubackfill/jobs/job/attempts/attempt-0001/receipt.json')
+
+    def check_peer_exit_during_inspection(self, release_lease):
+        queue = self.queue(allow_external=False)['queue']
+        request = worker.validate_job(self.request(job_id='peer', resume={'enabled': True}), self.root, queue)
+        lease = worker.acquire(self.root, request, 'attempt-0001')
+        self.addCleanup(lease.close)
+        pressure = worker._pressure
+
+        with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                              stdin=subprocess.PIPE, start_new_session=True, pass_fds=lease.fds) as peer:
+            lease.set_process(peer.pid)
+            if release_lease:
+                lease.close()
+            self.assertFalse(lease.released())
+
+            def snapshot(root):
+                if peer.returncode is None:
+                    stale = sample([dict(gpu(), processes=[dict(pid=peer.pid, used_mib=500)])])
+                    peer.communicate(timeout=10)
+                    self.assertEqual(lease.released(), release_lease)
+                    return stale
+                return sample()
+
+            def inspect(root, request, reservation):
+                if reservation.record['pgid'] is None:
+                    return pressure(root, request, reservation)
+                with mock.patch.object(worker, 'snapshot', side_effect=snapshot):
+                    reason = pressure(root, request, reservation)
+                if reason is None:
+                    (root / 'inspection-complete').touch()
+                return reason
+
+            receipt = self.run_pressure_case(inspect)
+        self.assertEqual(peer.returncode, 0)
+        self.assertEqual((receipt['returncode'], receipt['reason']), (0, None))
+
+    def test_running_inspection_rechecks_after_peer_releases_sampled_lease(self):
+        self.check_peer_exit_during_inspection(release_lease=True)
+
+    def test_running_inspection_rechecks_when_sampled_process_exits_before_lease_release(self):
+        self.check_peer_exit_during_inspection(release_lease=False)
+
+    def test_running_inspection_retries_busy_gate_then_detects_over_budget_gpu(self):
+        self.queue()
+        pressure = worker._pressure
+        checks = []
+
+        def inspect(root, request, reservation):
+            pid = reservation.record['pgid']
+            if pid is None:
+                return pressure(root, request, reservation)
+            checks.append(pid)
+            high_usage = sample([dict(gpu(), processes=[dict(pid=pid, used_mib=2001)])])
+            with mock.patch.object(worker, 'snapshot', return_value=high_usage):
+                if len(checks) == 1:
+                    with worker._lock(reservation.base / 'locks/admission.lock', existing=True):
+                        return pressure(root, request, reservation)
+                return pressure(root, request, reservation)
+
+        receipt = self.run_pressure_case(inspect)
+        self.assertEqual(len(checks), 2)
+        self.assertEqual((receipt['returncode'], receipt['reason']), (75, 'GPU_memory_budget_exceeded'))
+
+    def test_running_inspection_stops_after_continuous_gate_contention(self):
+        self.queue()
+        pressure = worker._pressure
+        writer = None
+        checks = []
+
+        def inspect(root, request, reservation):
+            nonlocal writer
+            if reservation.record['pgid'] is not None:
+                checks.append(reservation.record['pgid'])
+                if writer is None:
+                    writer = worker._lock(reservation.base / 'locks/admission.lock', existing=True)
+                    self.addCleanup(writer.close)
+            return pressure(root, request, reservation)
+
+        with mock.patch.object(worker, 'PRESSURE_INSPECTION_TIMEOUT_SECONDS', 0.12, create=True):
+            receipt = self.run_pressure_case(inspect)
+        self.assertGreater(len(checks), 1)
+        self.assertEqual(receipt['returncode'], 75)
+        self.assertIn('admission gate busy during inspection', receipt['reason'])
+
+    def test_inspection_shares_ledger_reads_and_releases_gate_before_sampling(self):
+        queue = self.queue()['queue']
+        request = worker.validate_job(self.request(), self.root, queue)
+        reservation = worker.acquire(self.root, request, 'attempt-0001')
+        self.addCleanup(reservation.close)
+        gate = reservation.base / 'locks/admission.lock'
+        read_active = worker._active
+
+        def check_reader(base):
+            writer = worker._lock(gate, existing=True)
+            if writer is not None:
+                writer.close()
+            self.assertIsNone(writer)
+            with worker._lock(gate, shared=True, existing=True):
+                return read_active(base)
+
+        def snapshot(root):
+            with worker._lock(gate, existing=True):
+                return sample()
+
+        with mock.patch.object(worker, '_active', side_effect=check_reader) as read, \
+                mock.patch.object(worker, 'snapshot', side_effect=snapshot):
+            self.assertIsNone(worker._pressure(self.root, request, reservation))
+        self.assertEqual(read.call_count, 2)
+
+    def test_running_inspection_stops_immediately_for_corrupt_live_ledger(self):
+        self.queue()
+        pressure = worker._pressure
+        checks = []
+
+        def inspect(root, request, reservation):
+            if reservation.record['pgid'] is not None:
+                checks.append(reservation.record['pgid'])
+                worker._write(reservation.path, {})
+            return pressure(root, request, reservation)
+
+        receipt = self.run_pressure_case(inspect)
+        self.assertEqual(len(checks), 1)
+        self.assertEqual((receipt['returncode'], receipt['reason']),
+                         (75, 'resource_or_ledger_unavailable: invalid reservation ledger'))
+
     def test_detached_submission_and_worker_complete(self):
         self.queue()
         with mock.patch.object(worker.subprocess, 'Popen') as launch:

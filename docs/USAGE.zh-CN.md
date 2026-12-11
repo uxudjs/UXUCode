@@ -112,6 +112,8 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 用 `gpu_submit` 提交 `queue_id` 与任务：`job_id`、命令参数数组 `command`、`cwd`、全部进程的峰值 `memory_mib` 和 `max_runtime_seconds`（正数或明确 `null`）。默认额外保留 1024 MiB，允许外部任务共卡；可在创建队列时设置 `allow_external: false`。没有完整断点协议的任务只在空卡上独占执行。单卡暂忙时等待；仅需求超过任一所选单卡安全容量且任务已有显存切分适配时，才按声明的卡数、逐卡显存预算和兼容型号组合申请同机多卡，不把显存简单相加或自动改写训练脚本。
 
+运行中的 worker 在资源采样前后以共享锁读取租约账本。锁暂忙、账本在采样中变动或采样中的进程刚退出时，下一轮重新巡检。连续 120 秒仍无法验证时，按 STOP 协议停止本次尝试。账本损坏或有效采样确认资源超限时直接触发停止流程。任务准入和磁盘额度更新使用独占锁。
+
 磁盘必须提供 `job.disk`，例如 `{paths: ["/project/run-output"], growth_mib: 512, checkpoint_mib: 256, safety_mib: 128}`，所需额外空闲为三项之和，即 896 MiB。提交前按实际任务、完整断点代数/临时副本、结果/日志/缓存增长和停止宽限期核算；已有文件不重复计入新增需求。没有统一 12 GiB 或省略时 1 MiB 的默认值。`paths` 为现存、独享且不重叠的任务写入目录；协调目录由调度器管理。首版需同一可验证 ext2/ext3/ext4/tmpfs 文件系统及已有 `findmnt`，不支持配额、链接或嵌套挂载。
 
 动态适配从 `GPU_BACKFILL_HELPER_DIR` 加载 `disk.py`，使用 `DiskBudget.from_environment().reserve(growth_mib, checkpoint_mib, {"step": n, "files": [绝对输出文件路径]})` 等待确认后再做超出旧额度的写入。`files` 提供仍存在的累计兑现输出凭据；只按核实的实际分配块减额，稀疏长度、硬链接和外部文件不抵扣。检查点 helper 在写新载荷前核对并申请所需保存额度；拒绝/超时不能继续该次写入，适配器须处理拒绝并沿 STOP 协议保存让路。保存额度缺少更小未来状态的证明时不减额。未接运行报告的任务按自身声明峰值预留，不能声称自动缩减。状态显示有效分项、依据概要、序号及空闲/总预留；5.2.0 使用新状态版本，旧字段/旧协调根明确拒绝，升级须另行核验全部 consumer 和完整断点后交接，不热改或收养旧 worker。

@@ -266,9 +266,9 @@ test('Linux staging self-check failure never activates the new release', linuxOn
   assert.equal(fs.existsSync(path.join(state, 'releases', transport.bundleIdentity(broken))), false);
 });
 
-test('real Linux bundle survives control disconnect and enforces pause and scoped cancellation', {
-  ...linuxOnly, timeout: 60000
-}, async () => {
+test('real Linux workers survive control disconnect and stay pinned across release switches', {
+  ...linuxOnly, timeout: 120000
+}, async (context) => {
   const item = fixture();
   const binaryDirectory = path.join(item.directory, 'bin');
   fs.mkdirSync(binaryDirectory);
@@ -286,7 +286,8 @@ test('real Linux bundle survives control disconnect and enforces pause and scope
       ? spawn(path.join(process.env.SystemRoot, 'System32/wsl.exe'), ['-d', 'Ubuntu', '--exec', '/usr/bin/env', 'PATH=' + mockPath, command, ...args], options)
       : spawn(command, args, { ...options, env: { ...process.env, PATH: mockPath } });
   };
-  const call = request => transport.invoke(selected, request, { platform: 'linux', spawn: mockedSpawn });
+  let files = transport.loadBundle();
+  const call = request => transport.invoke(selected, request, { platform: 'linux', spawn: mockedSpawn, files });
   const terminal = new Set(['completed', 'failed', 'cancelled', 'needs_verification']);
   const jobs = [];
   async function waitFor(jobId, accept, limit = 14000) {
@@ -300,19 +301,19 @@ test('real Linux bundle survives control disconnect and enforces pause and scope
     } while (Date.now() < deadline);
     throw new Error('Worker did not reach expected state: ' + JSON.stringify(value));
   }
-  const stopAware = 'import os,time; from pathlib import Path; stop=Path(os.environ["GPU_BACKFILL_STOP_FILE"]); end=time.monotonic()+12\nwhile time.monotonic()<end and not stop.exists(): time.sleep(0.05)\n';
+  const stopAware = 'import os,time; from pathlib import Path; stop=Path(os.environ["GPU_BACKFILL_STOP_FILE"]); end=time.monotonic()+30\nwhile time.monotonic()<end and not stop.exists(): time.sleep(0.05)\n';
   function job(jobId, code) {
     fs.mkdirSync(path.join(item.directory, jobId + '-output'), { recursive: true });
     return { job_id: jobId, cwd: item.root, command: [interpreter, '-I', '-B', '-c', code], memory_mib: 512,
       disk: { paths: [linuxPath(path.join(item.directory, jobId + '-output'))], growth_mib: 8, checkpoint_mib: 2, safety_mib: 1 },
-      max_runtime_seconds: 25, resume: { enabled: false, grace_seconds: 1, max_restarts: 0 } };
+      max_runtime_seconds: 45, resume: { enabled: false, grace_seconds: 1, max_restarts: 0 } };
   }
   try {
     const probe = await call({ action: 'probe' });
     assert.equal(probe.gpus.length, 2);
     assert.notEqual(probe.gpus[0].name, probe.gpus[1].name);
     assert.equal(fs.existsSync(path.join(item.directory, '.gpubackfill')), false);
-    await call({ action: 'prepare' });
+    const initial = await call({ action: 'prepare' });
     const preparedStatus = await call({ action: 'status' });
     assert.deepEqual(preparedStatus.jobs, []);
     assert.deepEqual(preparedStatus.queues, []);
@@ -331,21 +332,37 @@ test('real Linux bundle survives control disconnect and enforces pause and scope
     }
     // Each invoke has already closed its control process before this state read.
     const running = await waitFor('cancel-me', value => value.status === 'running');
-    assert.equal(running.status, 'running');
+    files = { ...files, 'worker.py': files['worker.py'] + '\n# Release switch fixture\n' };
+    const upgraded = await call({ action: 'prepare' });
+    assert.notEqual(upgraded.release_id, initial.release_id);
+    const current = JSON.parse(fs.readFileSync(path.join(item.directory, '.gpubackfill/current.json'), 'utf8'));
+    assert.equal(current.release_id, upgraded.release_id);
+    const pinned = await waitFor('cancel-me', value => value.status === 'running');
+    assert.equal(pinned.worker_pid, running.worker_pid);
+    const command = runPython('import json,sys; from pathlib import Path; ' +
+      'print(json.dumps((Path("/proc") / sys.stdin.read() / "cmdline").read_bytes().decode().split("\\0")))',
+    String(pinned.worker_pid));
+    assert.equal(command.status, 0, command.stderr);
+    assert.equal(JSON.parse(command.stdout)[2], path.posix.join(initial.release_dir, 'worker.py'));
+    context.diagnostic(`current=${upgraded.release_id}, running worker ${pinned.worker_pid} pinned to ${initial.release_id}`);
     await call({ action: 'cancel', job_id: 'cancel-me' });
-    assert.equal((await waitFor('cancel-me', value => terminal.has(value.status))).status, 'cancelled');
+    const cancelled = await waitFor('cancel-me', value => terminal.has(value.status));
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.worker_pid, pinned.worker_pid);
+    assert.equal(cancelled.last_attempt.reason, 'cancelled');
     const kept = await waitFor('keep-running', value => terminal.has(value.status));
     assert.equal(kept.status, 'completed', JSON.stringify(kept));
     assert.equal(fs.readFileSync(path.join(item.directory, 'completed-marker'), 'utf8'), 'done');
     await call({ action: 'queue_control', queue_id: 'integration', paused: true });
-    await call({ action: 'submit', queue_id: 'integration', job: job('paused', 'from pathlib import Path; Path("resumed-marker").write_text("done")') });
+    const recordRelease = 'import os; from pathlib import Path; Path("resumed-marker").write_text(os.environ["GPU_BACKFILL_HELPER_DIR"])';
+    await call({ action: 'submit', queue_id: 'integration', job: job('paused', recordRelease) });
     jobs.push('paused');
     await waitFor('paused', value => value.status === 'waiting');
     assert.equal(fs.existsSync(path.join(item.directory, 'resumed-marker')), false);
     await call({ action: 'queue_control', queue_id: 'integration', paused: false });
     const resumed = await waitFor('paused', value => terminal.has(value.status));
     assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
-    assert.equal(fs.readFileSync(path.join(item.directory, 'resumed-marker'), 'utf8'), 'done');
+    assert.equal(fs.readFileSync(path.join(item.directory, 'resumed-marker'), 'utf8'), upgraded.release_dir);
   } finally {
     for (const id of jobs) {
       await call({ action: 'cancel', job_id: id }).catch(() => {});
