@@ -157,7 +157,7 @@ git pull --ff-only
 
 ### Codex CLI
 
-在系统终端更新并核对版本。如 Codex 提示 Hook 待信任，请先审阅并确认。新开会话后输入 `@status`，首行以 `[UXUCODE:AUTO]` 开头即表示已启用 `auto`。若仍显示 `ULTRA`，说明升级保留了原选择。切换方法见「第一次使用与验证」。
+在系统终端更新并核对版本。如 Codex 提示 Hook 待信任，请先审阅并确认。新开会话后输入 `@status`，或在技能菜单中单独选择 UXUCode 的 `status` 并发送。首行以 `[UXUCODE:AUTO]` 开头即表示已启用 `auto`。若仍显示 `ULTRA`，说明升级保留了原选择。切换方法见「第一次使用与验证」。
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -329,7 +329,7 @@ git pull --ff-only
 
 ### Codex CLI
 
-在系統終端更新並核對版本。若 Codex 提示 Hook 待信任，請先檢閱並確認。開啟新工作階段後輸入 `@status`，首行以 `[UXUCODE:AUTO]` 開頭即表示已啟用 `auto`。若仍顯示 `ULTRA`，表示升級保留了原先的選擇。切換方式請見「第一次使用與驗證」。
+在系統終端更新並核對版本。若 Codex 提示 Hook 待信任，請先檢閱並確認。開啟新工作階段後輸入 `@status`，或在技能選單中單獨選取 UXUCode 的 `status` 並送出。首行以 `[UXUCODE:AUTO]` 開頭即表示已啟用 `auto`。若仍顯示 `ULTRA`，表示升級保留了原先的選擇。切換方式請見「第一次使用與驗證」。
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -501,7 +501,7 @@ After entering the Claude Code session, run:
 
 ### Codex CLI
 
-Update and check the version in a system terminal. If Codex requests hook approval, review the hooks before trusting them. Start a new session and run `@status`. A first line starting with `[UXUCODE:AUTO]` confirms `auto` is active. If it still shows `ULTRA`, the upgrade preserved your selection. See the first-use instructions above to switch.
+Update and check the version in a system terminal. If Codex requests hook approval, review the hooks before trusting them. Start a new session and type `@status`, or select the UXUCode `status` skill from the menu and send it on its own. A first line starting with `[UXUCODE:AUTO]` confirms `auto` is active. If it still shows `ULTRA`, the upgrade preserved your selection. See the first-use instructions above to switch.
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex

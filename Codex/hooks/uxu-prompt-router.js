@@ -11,6 +11,19 @@ function reject(reason) {
   process.stdout.write(JSON.stringify({ decision: 'block', reason }));
 }
 
+// A selector is user text. Only status needs a read-only snapshot from the hook.
+function isNativeStatus(prompt) {
+  const name = '$uxu-code:status';
+  if (prompt === name) return true;
+  const prefix = `[${name}](`;
+  if (!prompt.startsWith(prefix) || !prompt.endsWith(')')) return false;
+  const path = require('node:path');
+  const file = path.resolve(__dirname, '../skills/status/SKILL.md');
+  const target = prompt.slice(prefix.length, -1);
+  return target === file || target === file.replace(/[\\()]/g, '\\$&') ||
+    target === file.split(path.sep).join('/');
+}
+
 let input = '';
 process.stdin.on('data', chunk => { input += chunk; });
 process.stdin.on('error', () => process.exit(0));
@@ -19,7 +32,10 @@ process.stdin.on('end', () => {
   try { prompt = String(JSON.parse(input.replace(/^\uFEFF/, '')).prompt || '').replace(/^\uFEFF/, '').trim(); }
   catch { return; }
 
-  if (!prompt.startsWith('@')) return;
+  if (!prompt.startsWith('@')) {
+    if (!isNativeStatus(prompt)) return;
+    prompt = '@status';
+  }
 
   const [firstLine, ...bodyLines] = prompt.split(/\r?\n/);
   const match = firstLine.match(/^@([a-z-]+)(?:[ \t]+(.*))?$/);

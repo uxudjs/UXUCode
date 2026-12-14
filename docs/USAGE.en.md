@@ -244,6 +244,8 @@ Only a high-risk `action_id` directly enumerated by an approved project specific
 | Show current status | `/uxu-code:status` | `@status` | Mode, task progress, validation, and gate state |
 | Organize misplaced process files | `/uxu-code:clean` | `@clean` | A zero-write preview plus move, reference, and ignore changes |
 
+In Codex, send the UXUCode `status` skill on its own from the picker or type `@status`. Both read the same snapshot. If the project has no valid progress record, the mode still appears and the other fields show `unknown`. If the entire status is unavailable, check that the plugin’s `UserPromptSubmit` hook is enabled and trusted. Start a new session and select the skill from the current version.
+
 `clean` is not a delete command. Calling it without arguments produces only a zero-write preview; after reviewing the complete mapping, references, and repository `.gitignore` changes, only `/uxu-code:clean apply` or `@clean apply` executes them. Test naming is only for cross-language candidate discovery and does not prove ownership; project-native tests without a fixed legacy mapping or an exact entry in `work-products/clean-migration.json` remain in place. Every entry in this version 1 manifest must explicitly declare `source`, `target`, `tracking`, and `rewritePolicy`.
 Scanning skips dependency, version-control, and `__pycache__` directories at any depth.
 

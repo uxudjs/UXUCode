@@ -244,6 +244,8 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 | 查看当前状态 | `/uxu-code:status` | `@status` | 模式、任务进度、验证和门禁状态 |
 | 整理错放的过程文件 | `/uxu-code:clean` | `@clean` | 零写入预览、移动与引用／ignore 变化 |
 
+在 Codex 中，可单独选择并发送 UXUCode 的 `status` 技能，也可输入 `@status`。两种方式都读取同一份只读状态。项目没有有效进度记录时仍显示模式，其余字段显示 `unknown`。如果整个状态不可用，请检查插件的 `UserPromptSubmit` 是否已启用并受信任，重开会话后从当前版本的菜单重新选择。
+
 `clean` 不是删除命令。无参数调用只生成零写入预览；检查完整映射、引用和仓库 `.gitignore` 变化后，只有 `/uxu-code:clean apply` 或 `@clean apply` 才会执行。测试命名只用于跨语言发现候选，不证明归属；未获固定历史映射或 `work-products/clean-migration.json` 中精确条目授权的产品原生测试保留原位。该版本 1 清单的每项必须显式声明 `source`、`target`、`tracking` 和 `rewritePolicy`。
 扫描会跳过任意层级的依赖、版本控制与 `__pycache__` 目录。
 

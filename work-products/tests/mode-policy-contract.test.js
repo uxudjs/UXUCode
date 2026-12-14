@@ -804,6 +804,78 @@ test('status line uses shared-config mode and shows only fresh task, tests, and 
   }
 });
 
+function codexSkillLink(name, file = path.resolve(__dirname, '../../Codex/skills', name, 'SKILL.md')) {
+  return '[$uxu-code:' + name + '](' + file.replace(/[\\()]/g, '\\$&') + ')';
+}
+
+test('Codex native status selection returns the identical read-only @status snapshot', () => {
+  const host = routerHosts.find(h => h.name === 'Codex');
+  const file = path.resolve(__dirname, '../../Codex/skills/status/SKILL.md');
+  const forms = new Set([
+    '$uxu-code:status', codexSkillLink('status'),
+    '[$uxu-code:status](' + file + ')',
+    '[$uxu-code:status](' + file.split(path.sep).join('/') + ')'
+  ]);
+  const updatedAt = new Date().toISOString();
+  const fresh = workspace => completeState(workspace, { updatedAt });
+  const stale = workspace => completeState(workspace, { updatedAt: '2000-01-01T00:00:00Z' });
+  for (const prompt of forms) {
+    const router = path.resolve(__dirname, '../../Codex/hooks/uxu-prompt-router.js');
+    const result = runHook(router, null, JSON.stringify({ prompt }));
+    assert.match(host.context(result.stdout), /\[UXUCODE:AUTO\] task unknown · tests unknown · gate unknown/);
+    assert.equal(result.configText, undefined);
+    assert.equal(result.stateExists, false);
+  }
+  for (const state of [undefined, fresh, stale]) {
+    const run = prompt => runPromptRouter(host, prompt, state, { setupWorkspace: writePlan });
+    const expected = run('@status').stdout;
+    assert.match(expected, /Canonical UXUCode status payload:/);
+    for (const form of forms) {
+      const result = run('  ' + form + '\n');
+      assert.equal(result.stdout, expected);
+      assert.deepEqual(result.config, { mode: 'standard' });
+      assert.equal(result.stateExists, Boolean(state));
+      if (state !== fresh) assert.doesNotMatch(result.stdout, /tests passed|gate GO/);
+    }
+  }
+});
+
+test('Codex native status requires a standalone link to this plugin, without arguments', () => {
+  const host = routerHosts.find(h => h.name === 'Codex');
+  const link = codexSkillLink('status');
+  const previous = path.resolve(__dirname, 'previous/skills/status/SKILL.md');
+  for (const prompt of [
+    'status', '$status', '$other:status', '$uxu-code:status now', '$uxu-code:status\n@mode off',
+    'Explain $uxu-code:status', 'Explain ' + link, '> ' + link, '`' + link + '`',
+    link + ' apply', link + '\n@mode off', link + '\n' + link, link.replace('uxu-code:', 'other:'),
+    codexSkillLink('status', previous), codexSkillLink('status', '../skills/status/SKILL.md'),
+    codexSkillLink('status', 'https://example.invalid/skills/status/SKILL.md')
+  ]) {
+    const result = runPromptRouter(host, prompt);
+    assert.equal(result.stdout, '', prompt);
+    assert.deepEqual(result.config, { mode: 'standard' });
+    assert.equal(result.stateExists, false);
+  }
+});
+
+test('Codex native skill links never turn other skills or their arguments into commands', () => {
+  const host = routerHosts.find(h => h.name === 'Codex');
+  const skills = path.resolve(__dirname, '../../Codex/skills');
+  const prompts = fs.readdirSync(skills, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && entry.name !== 'status')
+    .flatMap(entry => [codexSkillLink(entry.name), '$uxu-code:' + entry.name]);
+  prompts.push(codexSkillLink('mode') + ' off', codexSkillLink('clean') + ' apply', codexSkillLink('build') + ' auto');
+  for (const prompt of prompts) {
+    const result = runPromptRouter(host, prompt);
+    assert.equal(result.stdout, '', prompt);
+    assert.deepEqual(result.config, { mode: 'standard' });
+    assert.equal(result.stateExists, false);
+  }
+  const claude = routerHosts.find(h => h.name === 'Claude');
+  assert.equal(runPromptRouter(claude, codexSkillLink('status')).stdout, '');
+  assert.equal(runPromptRouter(claude, '$uxu-code:status').stdout, '');
+});
+
 test('status route supplies the canonical payload without plugin-root shell variables', () => {
   for (const host of routerHosts) {
     const result = runPromptRouter(
