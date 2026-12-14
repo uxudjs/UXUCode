@@ -16,16 +16,16 @@ OpenClaw may host multiple agents with different workspaces. Run the installer s
 
 ## Install
 
-Preview the default `standard` profile first:
+Preview the workspace profile first. New workspaces use `auto`. An update without `--mode` keeps the workspace’s selected mode. Pass `--mode auto` to switch an existing workspace.
 
 ```text
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --dry-run
 ```
 
 Apply it after reviewing the exact target:
 
 ```text
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>"
 ```
 
 Replace the quoted placeholder with the absolute path to the actual OpenClaw workspace before running either command. Keeping the placeholder quoted prevents PowerShell from parsing `<` as an operator, but the placeholder itself is not a usable path.
@@ -47,7 +47,8 @@ Start a fresh OpenClaw session after installation so the workspace bootstrap fil
 
 | Mode | Behavior |
 |---|---|
-| `standard` | Concise, complete, exact scope, with brief evidence. Shipped default. |
+| `auto` | New workspace default. Start with focused checks, expand for risk or uncertainty and teach on request. |
+| `standard` | Concise, complete, exact scope, with brief evidence. |
 | `lite` | Adds conversational or educational context while remaining bounded. |
 | `full` | Adds assumptions, evidence, and verification for complex work. |
 | `ultra` | Shortest sufficient response and execution for simple, low-risk work. Explicit opt-in. |
@@ -80,13 +81,13 @@ UXUCode modes do not replace OpenClaw runtime controls. Continue to use OpenClaw
 1. Update this repository with the project's normal Git workflow.
 2. Run the profile validator.
 3. Preview the intended workspace update with `--dry-run`.
-4. Rerun the installer with that workspace's selected mode.
+4. Rerun the installer. Omit `--mode` to retain the selected mode.
 5. Start a fresh OpenClaw session and confirm the intended behavior.
 
 ```text
 node OpenClaw/scripts/validate-profile.js
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard --dry-run
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>"
 ```
 
 An update that changes an existing managed block creates and verifies a timestamped backup before writing.

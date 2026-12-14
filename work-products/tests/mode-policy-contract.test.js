@@ -9,7 +9,7 @@ const test = require('node:test');
 const codex = require('../../Codex/hooks/mode-policy');
 const claude = require('../../Claude/hooks/mode-policy');
 
-const expectedModes = ['standard', 'lite', 'full', 'ultra', 'off'];
+const expectedModes = ['auto', 'standard', 'lite', 'full', 'ultra', 'off'];
 
 function createHookTestEnvironment(tempRoot, platform = process.platform) {
   const appData = path.join(tempRoot, 'appdata');
@@ -40,6 +40,8 @@ test('mode hook fixtures isolate Windows and POSIX user configuration roots', ()
 
 function runWorkspaceCommand(args, {
   mode = 'standard',
+  rawConfig,
+  child = '',
   input = '',
   state,
   rawState = false,
@@ -55,7 +57,8 @@ function runWorkspaceCommand(args, {
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.mkdirSync(workspace);
   if (setupWorkspace) setupWorkspace(workspace);
-  fs.writeFileSync(configPath, JSON.stringify({ mode }));
+  if (rawConfig !== undefined) fs.writeFileSync(configPath, rawConfig);
+  else if (mode !== null) fs.writeFileSync(configPath, JSON.stringify({ mode }));
   const initialState = typeof state === 'function' ? state(workspace) : state;
   if (initialState !== undefined) {
     fs.writeFileSync(statePath, rawState ? initialState : JSON.stringify(initialState));
@@ -72,7 +75,7 @@ function runWorkspaceCommand(args, {
 
   try {
     const result = childProcess.spawnSync(process.execPath, args, {
-      cwd: workspace,
+      cwd: path.join(workspace, child),
       env: runtimeEnv,
       input,
       encoding: 'utf8'
@@ -85,9 +88,11 @@ function runWorkspaceCommand(args, {
       try { parsedState = JSON.parse(stateText); }
       catch { parsedState = null; }
     }
+    const configText = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : undefined;
     return {
       stdout: result.stdout,
-      config: JSON.parse(fs.readFileSync(configPath, 'utf8')),
+      configText,
+      config: configText && rawConfig === undefined ? JSON.parse(configText) : undefined,
       state: parsedState,
       stateExists,
       stateText
@@ -217,6 +222,97 @@ function assertRejectedWithoutWrites(host, prompt, expectedMessage) {
 }
 
 for (const host of routerHosts) {
+  test(`${host.name} new and invalid profiles use auto without changing disk`, () => {
+    const hooks = path.join(__dirname, '..', '..', host.name, 'hooks');
+    for (const rawConfig of [undefined, 'null', '{}', '[]', '{"mode":"unknown"}', '{']) {
+      const start = runWorkspaceCommand([path.join(hooks, 'uxu-session-start.js')], { mode: null, rawConfig });
+      const context = host.context(start.stdout);
+      assert.match(context, /active in auto mode/);
+      assert.ok(context.includes(codex.policyFor('auto')));
+      assert.doesNotMatch(context, /codegraph/i);
+      assert.equal(start.configText, rawConfig);
+      assert.equal(start.stateExists, false);
+    }
+    const status = runHook(path.join(hooks, 'uxu-prompt-router.js'), null,
+      JSON.stringify({ prompt: host.prefix + 'status' }));
+    assert.match(host.context(status.stdout), /\[UXUCODE:AUTO\]/);
+    assert.equal(status.configText, undefined);
+    const sub = runHook(path.join(hooks, 'uxu-subagent-start.js'), null);
+    assert.ok(JSON.parse(sub.stdout).hookSpecificOutput.additionalContext.includes(codex.policyFor('auto')));
+  });
+
+  test(`${host.name} mode switches apply immediately and never start a build`, () => {
+    const router = path.join(__dirname, '..', '..', host.name, 'hooks', 'uxu-prompt-router.js');
+    for (const mode of expectedModes) {
+      const result = runHook(router, 'ultra', JSON.stringify({ prompt: host.prefix + 'mode ' + mode }));
+      assert.equal(result.config.mode, mode);
+      assert.ok(host.context(result.stdout).includes(codex.policyFor(mode)));
+      assert.doesNotMatch(result.stdout, /"build"|Route this request/);
+      assert.equal(result.stateExists, false);
+    }
+    for (const arg of ['auto extra', 'AUTO', 'auto\napply']) {
+      assertRejectedWithoutWrites(host, host.prefix + 'mode ' + arg, /one of: auto,/);
+    }
+  });
+
+  test(`${host.name} ordinary input exits before loading any UXUCode dependencies`, () => {
+    const router = path.join(__dirname, '..', '..', host.name, 'hooks', 'uxu-prompt-router.js');
+    const probe = `
+      const entry = require.resolve(process.argv[1]);
+      require(entry);
+      process.once('beforeExit', () => process.stdout.write(String(require.cache[entry].children.length)));
+    `;
+    const result = runWorkspaceCommand(['-e', probe, router], {
+      mode: null, input: JSON.stringify({ prompt: 'Review this change without edits.' })
+    });
+    assert.equal(result.stdout, '0');
+    assert.equal(result.configText, undefined);
+    assert.equal(result.stateExists, false);
+  });
+
+  test(`${host.name} the paired workload needs no extra prompt text, config or state`, () => {
+    const cases = require('./auto-routing-cases.json');
+    assert.equal(new Set(cases.map(c => c.id)).size, 20);
+    assert.equal(cases.length, 20);
+    const router = path.join(__dirname, '..', '..', host.name, 'hooks', 'uxu-prompt-router.js');
+    for (const { prompt, route, rubric } of cases) {
+      assert.ok(prompt && route && rubric);
+      const result = runHook(router, null, JSON.stringify({ prompt }));
+      assert.equal(result.stdout, '');
+      assert.equal(result.configText, undefined);
+      assert.equal(result.stateExists, false);
+    }
+  });
+
+  test(`${host.name} only indexed code lookups get a bounded CodeGraph hint at startup`, () => {
+    const hooks = path.join(__dirname, '..', '..', host.name, 'hooks');
+    for (const scenario of ['root', 'nested', 'other repo', 'unrelated parent', 'file', 'absent']) {
+      const setupWorkspace = (dir) => {
+        if (scenario !== 'unrelated parent') fs.mkdirSync(path.join(dir, '.git'));
+        fs.mkdirSync(path.join(dir, 'src'));
+        if (scenario === 'other repo') fs.writeFileSync(path.join(dir, 'src', '.git'), 'gitdir: elsewhere');
+        if (scenario === 'file') fs.writeFileSync(path.join(dir, '.codegraph'), '');
+        else if (scenario !== 'absent') fs.mkdirSync(path.join(dir, '.codegraph'));
+      };
+      const opts = { setupWorkspace, child: scenario === 'root' ? '' : 'src' };
+      for (const script of ['uxu-session-start.js', 'uxu-subagent-start.js']) {
+        const { stdout } = runHook(path.join(hooks, script), null, '', undefined, opts);
+        const context = script === 'uxu-session-start.js' ? host.context(stdout)
+          : JSON.parse(stdout).hookSpecificOutput.additionalContext;
+        if (['root', 'nested'].includes(scenario)) {
+          assert.match(context, /codegraph node .*--file .*codegraph_explore.*maxFiles[=:] ?1/i);
+          assert.match(context, /(?:never|no) (?:auto-)?index/i);
+          assert.match(context, /reuse.*(?:stale|missing)/i);
+          assert.equal(context.split('codegraph_explore').length, 2);
+        } else assert.doesNotMatch(context, /codegraph/i);
+      }
+      const router = path.join(hooks, 'uxu-prompt-router.js');
+      const prompt = JSON.stringify({ prompt: host.prefix + 'debug' });
+      assert.doesNotMatch(runHook(router, 'auto', prompt, undefined, opts).stdout, /codegraph/i);
+      assert.equal(runHook(router, 'auto', '{"prompt":"嗨"}', undefined, opts).stdout, '');
+    }
+  });
+
   test(`${host.name} multiline routes preserve LF, CRLF, inline arguments, and body line breaks`, () => {
     const cases = [
       {
@@ -319,7 +415,8 @@ for (const host of routerHosts) {
     assert.match(context, /plain requests/i);
     assert.match(context, /GPUBackfill for authorized Linux NVIDIA jobs/i);
     assert.match(context, /silently apply one matching UXUCode skill per step/i);
-    assert.match(context, /read-only review.*debug.*test.*reframe.*experiment/i);
+    assert.match(context, /read-only review.*debug.*test.*reframe.*experiment.*isolat.*one variable/i);
+    assert.match(context, /GPUBackfill.*verify approved queue.*GPU first/i);
     assert.match(context, /never infer approval or expand scope/i);
     assert.ok(context.includes(host.syntax));
     assert.deepEqual(config, { mode: 'ultra' });
@@ -566,11 +663,11 @@ test('freshness accepts current timestamps and rejects expired, future, or malfo
   }
 });
 
-test('both host mode policies expose the documented five-mode contract', () => {
+test('both host mode policies expose the documented six-mode contract', () => {
   for (const policy of [codex, claude]) {
     assert.deepEqual(policy.supportedModes, expectedModes);
-    assert.equal(policy.resolveMode(), 'standard');
-    assert.equal(policy.resolveMode('invalid'), 'standard');
+    assert.equal(policy.resolveMode(), 'auto');
+    assert.equal(policy.resolveMode('invalid'), 'auto');
   }
 
   for (const mode of expectedModes) {
@@ -586,6 +683,7 @@ test('enabled modes retain safety and validation while preserving their distinct
     assert.match(policy, /Correctness, safety, explicit requirements, and validation evidence outrank compactness\./);
   }
 
+  assert.match(codex.policyFor('auto'), /risk.*(?:failure|uncertainty).*teach.*risk/i);
   assert.match(codex.policyFor('standard'), /smallest correct implementation/i);
   assert.match(codex.policyFor('lite'), /teaching context/i);
   assert.match(codex.policyFor('full'), /reuse, YAGNI/i);

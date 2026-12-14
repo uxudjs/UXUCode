@@ -53,7 +53,7 @@ Codex 示例：
 不要修改文件。
 ```
 
-`mode` 仍严格只接受单行，并且必须只有一个 `standard|lite|full|ultra|off` 参数。`clean` 也严格只接受单行：无参数仅做零写入预览，精确的 `apply` 才会在检查后执行；两者都不得追加多行任务正文。
+`mode` 仍严格只接受单行，并且必须只有一个 `auto|standard|lite|full|ultra|off` 参数。`clean` 也严格只接受单行：无参数仅做零写入预览，精确的 `apply` 才会在检查后执行；两者都不得追加多行任务正文。
 
 `ship` 只给出合并或发布就绪结论，不会自行提交、推送或部署。
 
@@ -100,8 +100,8 @@ codex plugin add uxu-code@uxu-code-codex
 在系统终端、UXUCode 仓库根目录中，把引号内的占位文字替换为目标 workspace 的绝对路径，先预览再安装：
 
 ```text
-node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --mode standard --dry-run
-node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>"
 ```
 
 安装后启动新的 OpenClaw 会话，让 workspace 文件重新加载。
@@ -255,11 +255,16 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 | 模式 | 行为 | 建议场景 |
 |---|---|---|
-| `standard` | 最小正确实现，表达完整而简洁 | 日常默认 |
+| `auto` | 从最小必要验证开始，按风险、失败或证据缺口扩大检查，按需讲解 | 新用户默认 |
+| `standard` | 最小正确实现，表达完整而简洁 | 固定简洁风格 |
 | `lite` | 保留更多教学解释，只提示更简单方案 | 新仓库、教学、讨论 |
 | `full` | 更强地约束复用、范围和可维护性 | 熟悉项目后的常规开发 |
 | `ultra` | 更积极地删除无价值复杂度，输出更短 | 明确、低风险的小任务 |
 | `off` | 关闭全局简化与压缩策略 | 排查策略影响或特殊任务 |
+
+Claude Code 和 Codex 在启动时读取模式。没有有效配置时使用 `auto`，显式设置的五种固定模式保持不变。可以用 `@mode auto` 或 `/uxu-code:mode auto` 切换，普通请求不需要命令。简单问题直接回答，教学请求保留步骤和示例。选择模式不会启动 `build auto`、更换模型、授权外部操作或增加分类请求。
+
+建议搭配安装 [CodeGraph](https://github.com/colbymchenry/codegraph) 插件。在已有 `.codegraph/` 索引的项目中，已知符号和文件时优先用 `codegraph node SYMBOL --file PATH`，探索调用关系时用 `codegraph_explore` 并从 `maxFiles: 1` 开始。按路径核对同名定义，复用已返回的源码。缺少工具、索引或证据时按需读取原文件。不会自动创建或同步索引。一般对话不查询，实际节省量取决于任务。
 
 无论选择哪种模式，正确性和安全始终优先。删除、迁移、认证、支付、权限、部署、架构和回滚等高风险场景会恢复完整说明。
 
@@ -338,7 +343,7 @@ OpenClaw 移除时，先备份 `AGENTS.md`，再只删除由 UXUCode 标记的�
 
 ```json
 {
-  "mode": "standard",
+  "mode": "auto",
   "language": "auto",
   "compactReview": true,
   "contextCompression": false,
@@ -380,7 +385,7 @@ Claude Code 与 Codex 在 Windows 使用 `%APPDATA%\uxucode\config.json`，在 m
 
 ### 11.1 能为使用者带来什么
 
-OpenClaw 安装会把 UXUCode 的范围控制、执行纪律、输出风格和高风险信息保护应用到指定 workspace。`standard` 是默认选择；`ultra` 适合明确、简单且低风险的任务。不同 workspace 可以选择不同模式。
+OpenClaw 安装会把 UXUCode 的范围控制、执行纪律、输出风格和高风险信息保护应用到指定 workspace。新安装默认 `auto`。更新时省略 `--mode` 会保留已选模式，显式传入 `--mode auto` 可切换。不同 workspace 可以选择不同模式。
 
 ### 11.2 文件保护与原生控制
 

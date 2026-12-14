@@ -6,7 +6,7 @@ const path = require('node:path');
 const BEGIN_MARKER = '<!-- UXUCODE:OPENCLAW:BEGIN -->';
 const END_MARKER = '<!-- UXUCODE:OPENCLAW:END -->';
 const MODE_PATTERN = /<!-- UXUCODE:MODE ([a-z]+) -->/g;
-const VALID_MODES = ['standard', 'lite', 'full', 'ultra', 'off'];
+const VALID_MODES = ['auto', 'standard', 'lite', 'full', 'ultra', 'off'];
 const REQUIRED_TEMPLATES = {
   'SOUL.md': ['# SOUL.md', '## Persona', '## Boundaries', '## Tone', '## Continuity'],
   'IDENTITY.md': ['# IDENTITY.md', '- Name:', '- Role:', '- Vibe:', '- Emoji:', '- Avatar:']
@@ -44,8 +44,8 @@ function validateProfile(content) {
   for (const mode of VALID_MODES) {
     if (!content.includes(`\`${mode}\``)) failures.push(`profile is missing mode: ${mode}`);
   }
-  if (!content.includes('`standard` is the shipped default')) {
-    failures.push('profile must identify standard as the shipped default');
+  if (!content.includes('`auto` is the shipped default')) {
+    failures.push('profile must identify auto as the shipped default');
   }
 
   for (const heading of [
@@ -153,7 +153,7 @@ function main() {
     process.exitCode = 1;
     return;
   }
-  console.log('OpenClaw profile validation passed: compact standard-default workspace policy, native workspace templates, and no plugin, hook, or skill scaffolding.');
+  console.log('OpenClaw profile validation passed: compact auto-default workspace policy, native workspace templates, and no plugin, hook, or skill scaffolding.');
 }
 
 if (require.main === module) main();

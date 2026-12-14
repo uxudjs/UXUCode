@@ -1,11 +1,6 @@
 #!/usr/bin/env node
 
-const { readConfig, writeConfig } = require('./hook-state');
-const { policyFor, resolveMode, supportedModes, workflowPolicy } = require('./mode-policy');
-const { statusSnapshot } = require('./uxu-statusline');
-
 const commands = new Set(['help', 'reframe', 'spec', 'plan', 'build', 'debug', 'test', 'review', 'simplify', 'ship', 'mode', 'audit', 'debt', 'commit', 'compress', 'stats', 'status', 'clean']);
-const modes = new Set(supportedModes);
 function emit(text) {
   if (text) process.stdout.write(text);
 }
@@ -41,9 +36,11 @@ process.stdin.on('end', () => {
     return;
   }
 
+  const { readConfig, writeConfig } = require('./hook-state');
+  const { policyFor, resolveMode, supportedModes, workflowPolicy } = require('./mode-policy');
   if (command === 'mode') {
-    if (bodyLines.length > 0 || !modes.has(args)) {
-      reject('UXUCode mode requires exactly one of: standard, lite, full, ultra, off.');
+    if (bodyLines.length > 0 || !supportedModes.includes(args)) {
+      reject(`UXUCode mode requires exactly one of: ${supportedModes.join(', ')}.`);
       return;
     }
     const config = {
@@ -55,12 +52,13 @@ process.stdin.on('end', () => {
       mode: args
     };
     writeConfig(config);
-    emit(`UXUCode mode changed to ${args}.`);
+    emit(`UXUCode mode changed to ${args}. ${policyFor(args)}`);
     return;
   }
 
   const mode = resolveMode(readConfig().mode);
   if (command === 'status') {
+    const { statusSnapshot } = require('./uxu-statusline');
     const snapshot = statusSnapshot();
     emit(`Route this request to the "status" skill with arguments "". Canonical UXUCode status payload:\n${snapshot.line}\nCurrent task: ${snapshot.currentTask}\nLast update: ${snapshot.updatedAt}\nUse the status line exactly as the first line; do not rerun or reconstruct it. ${policyFor(mode)} ${workflowPolicy}`);
     return;

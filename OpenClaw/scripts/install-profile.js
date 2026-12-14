@@ -36,8 +36,7 @@ function parseArgs(argv) {
   }
 
   if (!options.workspace) throw new Error('--workspace is required');
-  options.mode ||= 'standard';
-  if (!VALID_MODES.includes(options.mode)) throw new Error(`invalid mode: ${options.mode}`);
+  if (options.mode !== undefined && !VALID_MODES.includes(options.mode)) throw new Error(`invalid mode: ${options.mode}`);
   return options;
 }
 
@@ -72,7 +71,7 @@ function inspectManagedBlock(content) {
   if (modes.length !== 1 || !VALID_MODES.includes(modes[0])) {
     throw new Error('AGENTS.md managed block has an invalid mode declaration');
   }
-  return { start, endExclusive, block };
+  return { start, endExclusive, block, mode: modes[0] };
 }
 
 function appendBlock(content, block, newline) {
@@ -144,8 +143,6 @@ function resolveWorkspace(workspace) {
 function installProfile(options, dependencies = {}) {
   const log = dependencies.log || console.log;
   const now = dependencies.now || new Date();
-  const mode = options.mode || 'standard';
-  if (!VALID_MODES.includes(mode)) throw new Error(`invalid mode: ${mode}`);
 
   const workspace = resolveWorkspace(options.workspace);
   const agentsPath = path.join(workspace, 'AGENTS.md');
@@ -171,6 +168,7 @@ function installProfile(options, dependencies = {}) {
   }
   const current = original.toString('utf8');
   const managed = inspectManagedBlock(current);
+  const mode = options.mode === undefined ? (managed?.mode ?? 'auto') : options.mode;
   const newline = newlineFor(current);
   const rendered = renderProfile(fragment, mode, newline);
   const next = managed

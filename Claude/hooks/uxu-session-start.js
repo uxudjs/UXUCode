@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-const { readConfig, readState } = require('./hook-state');
-const { intentPolicy, policyFor, resolveMode, workflowPolicy } = require('./mode-policy');
+const { hasCodeGraph, readConfig, readState } = require('./hook-state');
+const { codeLookupPolicy, intentPolicy, policyFor, resolveMode, workflowPolicy } = require('./mode-policy');
 
 const config = readConfig();
 const mode = resolveMode(config.mode);
@@ -11,6 +11,7 @@ const context = [
   'Optional commands use /uxu-code:<command> only. No aliases.',
   intentPolicy,
   policyFor(mode),
+  hasCodeGraph() ? codeLookupPolicy : '',
   workflowPolicy,
   state.currentTask ? `Current task: ${state.currentTask}.` : '',
   state.tests ? `Last recorded tests: ${state.tests}.` : ''

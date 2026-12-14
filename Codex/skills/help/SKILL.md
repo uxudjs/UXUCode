@@ -9,6 +9,8 @@ Use the host-native command form: Claude Code uses `/uxu-code:<command>`; Codex 
 
 List exactly these public commands: `help`, `reframe`, `spec`, `plan`, `build`, `debug`, `test`, `review`, `simplify`, `ship`, `mode`, `audit`, `debt`, `commit`, `compress`, `stats`, `status`, and `clean`.
 
+Explain that `auto` is the default mode for new users. Existing modes stay selected. `mode auto` adapts checks and answer depth without starting `build auto` or switching models. Recommend optional CodeGraph for indexed code lookup.
+
 Use `reframe` to challenge the problem definition, rebuild the model from first principles, and design a test that could disprove it.
 
 Recommend this workflow: run `spec` when requirements or material risks are unresolved, then use `plan → build → review → simplify → ship`. Allow `plan` to start from thorough debug evidence or clear user requirements. Explain that `build auto` requires an approved stable plan and reliable tests.

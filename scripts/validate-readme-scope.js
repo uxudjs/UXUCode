@@ -101,6 +101,9 @@ function validateReadme(readme) {
       }
     }
 
+    if (!purpose.includes('[CodeGraph](https://github.com/colbymchenry/codegraph)')) {
+      failures.push(definition.marker + ': missing recommended CodeGraph link');
+    }
     const install = sectionBetween(section, definition.headings[2], definition.headings[3]);
     const verify = sectionBetween(section, definition.headings[3], definition.headings[4]);
     const update = sectionBetween(section, definition.headings[4], definition.headings[5]);
@@ -136,12 +139,15 @@ function validateReadme(readme) {
       if (!installCodex.includes(required)) failures.push(definition.marker + ': Codex CLI installation is missing ' + required);
     }
     for (const required of [
-      `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}" --mode standard --dry-run`,
-      `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}" --mode standard`
+      `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}" --dry-run`,
+      `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}"`
     ]) {
       if (!installOpenClaw.includes(required)) failures.push(definition.marker + ': OpenClaw installation is missing ' + required);
     }
 
+    if (!verify.includes('`@mode auto`') || !verify.includes('`/uxu-code:mode auto`')) {
+      failures.push(definition.marker + ': missing auto mode instructions');
+    }
     if (!verifyClaude.includes('/uxu-code:help')) {
       failures.push(definition.marker + ': Claude Code verification is missing /uxu-code:help');
     }

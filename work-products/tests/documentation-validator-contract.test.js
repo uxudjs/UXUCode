@@ -14,7 +14,7 @@ const multilineCommandContracts = [
   [
     '除 `mode` 和 `clean` 外，一般公开命令把命令入口和可选内联参数写在首行；后续行属于同一命令的任务正文。',
     '路由会保留任务正文内部换行，只去除无意义的首尾空白。',
-    '`mode` 仍严格只接受单行，并且必须只有一个 `standard|lite|full|ultra|off` 参数。',
+    '`mode` 仍严格只接受单行，并且必须只有一个 `auto|standard|lite|full|ultra|off` 参数。',
     '`clean` 也严格只接受单行：无参数仅做零写入预览，精确的 `apply` 才会在检查后执行；两者都不得追加多行任务正文。',
     '/uxu-code:audit inspect gates\n重点检查状态生命周期，\n不要修改文件。',
     '@audit inspect gates\n重点检查状态生命周期，\n不要修改文件。'
@@ -22,7 +22,7 @@ const multilineCommandContracts = [
   [
     '除 `mode` 和 `clean` 外，一般公開命令把命令入口和可選行內參數寫在首行；後續行屬於同一命令的任務正文。',
     '路由會保留任務正文內部換行，只移除無意義的首尾空白。',
-    '`mode` 仍嚴格只接受單行，並且必須只有一個 `standard|lite|full|ultra|off` 參數。',
+    '`mode` 仍嚴格只接受單行，並且必須只有一個 `auto|standard|lite|full|ultra|off` 參數。',
     '`clean` 也嚴格只接受單行：無參數只做零寫入預覽，精確的 `apply` 才會在檢查後執行；兩者都不得附加多行任務正文。',
     '/uxu-code:audit inspect gates\n重點檢查狀態生命週期，\n不要修改檔案。',
     '@audit inspect gates\n重點檢查狀態生命週期，\n不要修改檔案。'
@@ -30,7 +30,7 @@ const multilineCommandContracts = [
   [
     'Except for `mode` and `clean`, put a public command entry and any optional inline arguments on the first line; every following line is the same command\'s task body.',
     'Routing preserves line breaks inside the task body and removes only meaningless leading and trailing whitespace.',
-    '`mode` remains strictly single-line and must contain exactly one `standard|lite|full|ultra|off` argument.',
+    '`mode` remains strictly single-line and must contain exactly one `auto|standard|lite|full|ultra|off` argument.',
     '`clean` also remains strictly single-line: no argument is a zero-write preview, while exact `apply` executes only after review; neither command accepts a multiline task body.',
     '/uxu-code:audit inspect gates\nFocus on state lifecycle,\nand do not modify files.',
     '@audit inspect gates\nFocus on state lifecycle,\nand do not modify files.'
@@ -55,6 +55,15 @@ function moveToken(section, token, before) {
 test('documentation validators accept the canonical README and guides', () => {
   assert.deepEqual(validateReadme(readme), []);
   assert.deepEqual(validateGuides(guides, readme), []);
+});
+
+test('each README language recommends optional CodeGraph and explains switching to auto', () => {
+  const link = '[CodeGraph](https://github.com/colbymchenry/codegraph)';
+  assert.equal(readme.split(link).length - 1, 3);
+  for (const match of readme.matchAll(/\[CodeGraph\]\([^)]+\)|`@mode auto`|`\/uxu-code:mode auto`/g)) {
+    const copy = readme.slice(0, match.index) + readme.slice(match.index + match[0].length);
+    assert.ok(validateReadme(copy).length > 0, 'accepted missing ' + match[0]);
+  }
 });
 
 test('guide validation accepts equivalent LF and Windows CRLF multi-line commands', () => {

@@ -7,7 +7,7 @@ const test = require('node:test');
 
 const root = path.resolve(__dirname, '..', '..');
 const packages = ['Claude', 'Codex'];
-const expectedModes = ['standard', 'lite', 'full', 'ultra', 'off'];
+const expectedModes = ['auto', 'standard', 'lite', 'full', 'ultra', 'off'];
 const claudePolicy = require('../../Claude/hooks/mode-policy');
 const codexPolicy = require('../../Codex/hooks/mode-policy');
 

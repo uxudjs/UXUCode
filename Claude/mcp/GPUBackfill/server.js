@@ -3,7 +3,7 @@
 
 const { invoke } = require('./transport');
 
-const VERSION = '5.11.0';
+const VERSION = '5.12.0';
 const PROTOCOL_VERSION = '2025-11-25';
 const MAX_FRAME = 1024 * 1024;
 const STOP_PROTOCOL = 'checkpoint_exit_75';

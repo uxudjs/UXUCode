@@ -14,8 +14,26 @@ const stateMaxAgeMs = 24 * 60 * 60 * 1000;
 const futureToleranceMs = 5 * 60 * 1000;
 
 function readConfig() {
-  try { return JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')); }
-  catch { return {}; }
+  try {
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+    return config && typeof config === 'object' && !Array.isArray(config) ? config : {};
+  } catch { return {}; }
+}
+
+function hasCodeGraph() {
+  let directory = workspaceRoot;
+  try {
+    while (!fs.existsSync(path.join(directory, '.git'))) {
+      const parent = path.dirname(directory);
+      if (parent === directory) {
+        directory = workspaceRoot;
+        break;
+      }
+      directory = parent;
+    }
+    return directory !== os.homedir() &&
+      fs.lstatSync(path.join(directory, '.codegraph'), { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch { return false; }
 }
 
 function writeConfig(value) {
@@ -151,6 +169,7 @@ function readStateStatus(now = Date.now()) {
 }
 
 module.exports = {
+  hasCodeGraph,
   readConfig,
   readState: () => readStateStatus().state,
   readStateStatus,

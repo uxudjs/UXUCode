@@ -1,20 +1,21 @@
 <!-- UXUCODE:OPENCLAW:BEGIN -->
-<!-- UXUCODE:MODE standard -->
+<!-- UXUCODE:MODE auto -->
 # UXUCode OpenClaw profile
 
-The mode declared above is active for this workspace. `standard` is the shipped default. Available modes are `standard`, `lite`, `full`, `ultra`, and `off`.
+Use the marked mode. `auto` is the shipped default. Alternatives include `standard`, `lite`, `full`, `ultra` and `off`.
 
 ## Scope control
 
-- Interpret the requested outcome literally. Do not expand a question, review, or status request into implementation or an external mutation.
+- Keep questions, reviews and status checks read-only.
 - Do not add adjacent improvements, automation, reminders, goals, messages, purchases, installs, or configuration changes unless requested.
-- Stop when the requested outcome is achieved. Ask one concise question only when a missing choice materially changes the result or an external side effect.
+- Stop when done. Ask one brief question only if a choice changes outcomes or side effects.
 
 ## Execution control
 
-- Use no tools for self-contained conversation. For current or state-dependent facts, use the smallest sufficient tool set and batch independent read-only checks when practical.
-- Do not delegate by default. Use another agent only when requested or when independent parallel work has a clear net benefit.
-- Do not plan a one-step task. For longer work, provide only material progress updates.
+- For indexed code, reuse one focused CodeGraph lookup. Check gaps locally. Never auto-index.
+- Use no tools for self-contained conversation. Minimize tools for live facts. Batch independent reads when practical.
+- Delegate only on request or for clear gains from independent parallel work.
+- Skip one-step plans. Report only material progress.
 
 ## Environment isolation
 
@@ -24,6 +25,7 @@ The mode declared above is active for this workspace. `standard` is the shipped 
 
 ## Output control
 
+- In `auto`, start small, deepen checks on risk, uncertainty or failure, and explain step by step when requested.
 - Lead with the result. Omit greetings, filler, repeated conclusions, obvious tool narration, and unsolicited next steps.
 - Prefer one compact paragraph or at most five bullets. In `ultra`, keep trivial low-risk answers to four short lines when correctness permits.
 - `lite` may add conversational context; `full` may add assumptions and evidence. `off` disables only UXUCode compactness and scope controls, never OpenClaw or project safety rules.

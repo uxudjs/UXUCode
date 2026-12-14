@@ -12,6 +12,8 @@ Verifiable software engineering workflows for Claude Code, Codex and OpenClaw, w
 
 ## 产品用途
 
+**开发项目时，建议搭配安装 [CodeGraph](https://github.com/colbymchenry/codegraph) 插件。** 已有 `.codegraph/` 索引时，UXUCode 会引导宿主优先查询相关符号与调用者。没有索引也能独立使用，照常查阅源码。在项目根目录运行 `codegraph status` 可检查索引。只有决定为该项目建立索引时，才运行 `codegraph init`。UXUCode 不会代为安装或初始化。
+
 范围待明确时可用 `spec`，需求已经清楚时，也可以直接进入 `plan`。实施用 `build`，按需使用 `debug`、`test`、`review` 和 `ship`。正式过程文件和测试归入 `work-products/`，产品文件使用项目原有位置。
 
 规格、计划、任务清单和持久测试是可进入版本控制的正式项目事实，调试记录和其他未声明过程文件默认只保留在本地。仓库静态校验通过不代表已安装的插件缓存已经重新加载。
@@ -61,13 +63,17 @@ codex plugin add uxu-code@uxu-code-codex
 在系统终端、UXUCode 仓库根目录中，把占位文字替换为目标工作区的绝对路径，先预览再安装。
 
 ```powershell
-node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --mode standard --dry-run
-node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>" --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工作区绝对路径>"
 ```
 
 ## 第一次使用与验证
 
 在 Claude Code 或 Codex 中直接说「只审查这次修改，别改文件」即可。启动时载入的规则会提示模型按意图选择流程。日常使用无需输入命令。
+
+新安装默认使用 `auto`。先做最小必要检查，失败或证据不足再扩大验证，遇到风险会交代完整细节。更新保留原模式。要切换，在 Codex 输入 `@mode auto`，在 Claude Code 输入 `/uxu-code:mode auto`。切换不会启动构建或更换模型。
+
+**5.12.0 的实测范围**　普通消息不会逐条追加路由提示。用 CodeGraph 查询 12 个已知符号时，直接指定文件和符号比限制为单文件的探索查询少返回 67.6% 的 token。初版 `auto` 的配对测试未显示整体用量下降，修订版仅做离线验证，尚未证实能节省总费用或提高首答通过率。
 
 ### Claude Code
 
@@ -151,7 +157,7 @@ git pull --ff-only
 
 ### Codex CLI
 
-在系统终端更新并核对版本，再启动新会话。 如宿主提示 Hook 待信任，请先检查内容并确认。
+在系统终端更新并核对版本。如 Codex 提示 Hook 待信任，请先审阅并确认。新开会话后输入 `@status`，首行以 `[UXUCODE:AUTO]` 开头即表示已启用 `auto`。若仍显示 `ULTRA`，说明升级保留了原选择。切换方法见「第一次使用与验证」。
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -160,7 +166,7 @@ codex plugin list --marketplace uxu-code-codex --json
 
 ### OpenClaw
 
-重新运行 `OpenClaw/scripts/install-profile.js`，先用 `--dry-run` 检查，再依目标工作区选择的模式安装。
+重新运行 `OpenClaw/scripts/install-profile.js`，先用 `--dry-run` 检查。更新时省略 `--mode` 即可保留工作区已选模式。
 
 ## 完整指南
 
@@ -177,6 +183,8 @@ codex plugin list --marketplace uxu-code-codex --json
 # 🇹🇼 繁體中文
 
 ## 產品用途
+
+**開發專案時，建議搭配安裝 [CodeGraph](https://github.com/colbymchenry/codegraph) 外掛。** 已有 `.codegraph/` 索引時，UXUCode 會引導宿主優先查詢相關符號與呼叫者。沒有索引也能獨立使用，會照常查閱原始碼。在專案根目錄執行 `codegraph status` 可檢查索引。只有決定為該專案建立索引時，才執行 `codegraph init`。UXUCode 不會代為安裝或初始化。
 
 範圍尚待確認時可用 `spec`，需求已經清楚時，也可以直接進入 `plan`。執行時使用 `build`，並按需使用 `debug`、`test`、`review` 和 `ship`。正式過程文件與測試放在 `work-products/`，產品檔案沿用專案原有位置。
 
@@ -227,13 +235,17 @@ codex plugin add uxu-code@uxu-code-codex
 把預留文字換成目標工作區的絕對路徑，先預覽再安裝。
 
 ```powershell
-node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工作區絕對路徑>" --mode standard --dry-run
-node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工作區絕對路徑>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工作區絕對路徑>" --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工作區絕對路徑>"
 ```
 
 ## 第一次使用與驗證
 
 在 Claude Code 或 Codex 直接說「只審查這次修改，先別改檔」即可。啟動時載入的規則會提示模型依意圖選擇流程。日常使用無需輸入命令。
+
+新安裝預設使用 `auto`。先做最小必要檢查，失敗或證據不足再擴大驗證，遇到風險會交代完整細節。更新保留原模式。要切換，在 Codex 輸入 `@mode auto`，在 Claude Code 輸入 `/uxu-code:mode auto`。切換不會啟動建置或更換模型。
+
+**5.12.0 的實測範圍**　一般訊息不會逐則追加路由提示。用 CodeGraph 查詢 12 個已知符號時，直接指定檔案與符號比限定單一檔案的探索查詢少回傳 67.6% 的 token。初版 `auto` 的配對測試未顯示整體用量下降，修訂版僅做離線驗證，尚未證實能節省總費用或提高首答通過率。
 
 ### Claude Code
 
@@ -317,7 +329,7 @@ git pull --ff-only
 
 ### Codex CLI
 
-在系統終端更新並核對版本，接著啟動新工作階段。 若宿主提示 Hook 待信任，請先檢查內容並確認。
+在系統終端更新並核對版本。若 Codex 提示 Hook 待信任，請先檢閱並確認。開啟新工作階段後輸入 `@status`，首行以 `[UXUCODE:AUTO]` 開頭即表示已啟用 `auto`。若仍顯示 `ULTRA`，表示升級保留了原先的選擇。切換方式請見「第一次使用與驗證」。
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -326,7 +338,7 @@ codex plugin list --marketplace uxu-code-codex --json
 
 ### OpenClaw
 
-重新執行 `OpenClaw/scripts/install-profile.js`，先用 `--dry-run` 檢查，再按目標工作區的模式安裝。
+重新執行 `OpenClaw/scripts/install-profile.js`，先用 `--dry-run` 檢查。更新時省略 `--mode` 即可保留工作區已選模式。
 
 ## 完整指南
 
@@ -343,6 +355,8 @@ codex plugin list --marketplace uxu-code-codex --json
 # 🇺🇸 English
 
 ## What It Does
+
+**We recommend installing the [CodeGraph](https://github.com/colbymchenry/codegraph) plugin alongside UXUCode for coding projects.** It is optional. With an existing `.codegraph/` index, UXUCode guides the host to look up specific symbols and callers first. Otherwise it uses regular source lookup. Run `codegraph status` at the project root to check the index. Run `codegraph init` only if you choose to index that project. UXUCode never installs or initializes CodeGraph automatically.
 
 Use `spec` to clarify scope. Or when the request is already clear, you can go directly to `plan`. Use `build` for implementation and `debug`, `test`, `review` and `ship` as needed. Keep workflow files and tests in `work-products/` and product files in their project locations.
 
@@ -393,13 +407,17 @@ codex plugin add uxu-code@uxu-code-codex
 Replace the placeholder with your workspace's absolute path. Preview before installing.
 
 ```powershell
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard --dry-run
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>"
 ```
 
 ## First Use and Verification
 
 In Claude Code or Codex, try “Review this change without editing any files.” The startup instructions guide the model to choose a workflow from your request. Commands are optional.
+
+New installations default to `auto`. It starts with a focused check, expands verification on failure or uncertainty, and gives full details for risks. Existing modes stay selected. Use `@mode auto` in Codex or `/uxu-code:mode auto` in Claude Code to switch. This does not start a build or change your model.
+
+**What we measured in 5.12.0** Ordinary messages receive no per-message routing prompt. For 12 known symbols, direct CodeGraph lookups by file and symbol returned 67.6% fewer tokens than exploration limited to one file. Total token use did not fall in the initial `auto` comparison. We tested the revision offline only. Savings and better first-pass results remain unproven.
 
 ### Claude Code
 
@@ -483,7 +501,7 @@ After entering the Claude Code session, run:
 
 ### Codex CLI
 
-Run the update and check the version in a system terminal. Then start a new session. If the host requests hook approval, review the hooks before trusting them.
+Update and check the version in a system terminal. If Codex requests hook approval, review the hooks before trusting them. Start a new session and run `@status`. A first line starting with `[UXUCODE:AUTO]` confirms `auto` is active. If it still shows `ULTRA`, the upgrade preserved your selection. See the first-use instructions above to switch.
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -492,7 +510,7 @@ codex plugin list --marketplace uxu-code-codex --json
 
 ### OpenClaw
 
-Rerun `OpenClaw/scripts/install-profile.js` for the target workspace. Use `--dry-run` first, then install with the workspace's selected mode.
+Rerun `OpenClaw/scripts/install-profile.js` for the target workspace. Preview with `--dry-run` first. Omit `--mode` on update to keep the workspace’s selected mode.
 
 ## Complete Guide
 

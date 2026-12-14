@@ -53,7 +53,7 @@ Focus on state lifecycle,
 and do not modify files.
 ```
 
-`mode` remains strictly single-line and must contain exactly one `standard|lite|full|ultra|off` argument. `clean` also remains strictly single-line: no argument is a zero-write preview, while exact `apply` executes only after review; neither command accepts a multiline task body.
+`mode` remains strictly single-line and must contain exactly one `auto|standard|lite|full|ultra|off` argument. `clean` also remains strictly single-line: no argument is a zero-write preview, while exact `apply` executes only after review; neither command accepts a multiline task body.
 
 `ship` only returns a merge or release-readiness decision. It does not commit, push, or deploy by itself.
 
@@ -100,8 +100,8 @@ Restart Codex after installation. The local Marketplace entry references the clo
 In a system terminal, from the UXUCode repository root, replace the quoted placeholder with the absolute path to the target workspace, then preview and install:
 
 ```text
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard --dry-run
-node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --mode standard
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>" --dry-run
+node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-openclaw-workspace-path>"
 ```
 
 Start a new OpenClaw session after installation so it reloads the workspace files.
@@ -255,11 +255,16 @@ Root `tasks/` is fully reconciled first; any unmapped entry returns `BLOCKED` an
 
 | Mode | Behavior | Suggested use |
 |---|---|---|
-| `standard` | Smallest correct implementation with complete, concise output | Everyday default |
+| `auto` | Start with focused checks, expand for risk, failure or uncertainty, and teach on request | Default for new users |
+| `standard` | Smallest correct implementation with complete, concise output | Consistent concise style |
 | `lite` | More teaching context and suggestions for simpler options | New repositories, teaching, discussion |
 | `full` | Stronger reuse, scope, and maintainability discipline | Routine work in a familiar project |
 | `ultra` | More aggressive removal of valueless complexity and shorter output | Clear, low-risk, small tasks |
 | `off` | Disables global simplification and compression policies | Isolating policy effects or special tasks |
+
+Claude Code and Codex load the selected mode at startup. Missing or invalid settings use `auto`. The five fixed modes keep their explicit settings. Use `@mode auto` or `/uxu-code:mode auto` to switch. Ordinary requests need no command. Simple questions get direct answers. Teaching requests keep steps and examples. Changing modes never starts `build auto`, switches models, grants permission or adds a classifier call.
+
+We recommend installing the [CodeGraph](https://github.com/colbymchenry/codegraph) plugin. In projects with an existing `.codegraph/` index, prefer `codegraph node SYMBOL --file PATH` for a known symbol and file. For exploration, start with `codegraph_explore` and `maxFiles: 1`. Check paths when definitions share a name and reuse returned source. Read the relevant source directly if tools, indexes or evidence are missing or stale. UXUCode never creates or syncs an index automatically. Conversation needs no lookup. Savings vary by task.
 
 Correctness and safety always take priority. Deletion, migration, authentication, payment, permissions, deployment, architecture, and rollback restore full detail in every mode.
 
@@ -338,7 +343,7 @@ Default configuration:
 
 ```json
 {
-  "mode": "standard",
+  "mode": "auto",
   "language": "auto",
   "compactReview": true,
   "contextCompression": false,
@@ -380,7 +385,7 @@ Each run requires a boolean `accepted`. Record observed string identifiers for `
 
 ### 11.1 User Value
 
-The OpenClaw installation applies UXUCode's scope control, execution discipline, output style, and high-risk information safeguards to a selected workspace. `standard` is the default; `ultra` suits clear, simple, low-risk tasks. Each workspace can use a different mode.
+The OpenClaw installation applies UXUCode's scope control, execution discipline, output style, and high-risk information safeguards to a selected workspace. New installs use `auto`. Omit `--mode` on update to keep the selected mode or pass `--mode auto` to switch. Each workspace can use a different mode.
 
 ### 11.2 File Protection and Native Controls
 

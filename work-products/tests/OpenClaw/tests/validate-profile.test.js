@@ -48,9 +48,9 @@ test('profile: rejects missing, duplicate, nested, and incomplete markers', () =
 test('profile: rejects invalid or multiple mode declarations', () => {
   const fragment = canonicalFragment();
 
-  expectFailure(fragment.replace('standard -->', 'turbo -->'), 'invalid mode');
+  expectFailure(fragment.replace('auto -->', 'turbo -->'), 'invalid mode');
   expectFailure(
-    fragment.replace('<!-- UXUCODE:MODE standard -->', '<!-- UXUCODE:MODE standard -->\n<!-- UXUCODE:MODE ultra -->'),
+    fragment.replace('<!-- UXUCODE:MODE auto -->', '<!-- UXUCODE:MODE standard -->\n<!-- UXUCODE:MODE ultra -->'),
     'exactly one mode declaration'
   );
 });
@@ -138,13 +138,13 @@ function backupNames(workspace) {
   return fs.readdirSync(workspace).filter((name) => name.startsWith('AGENTS.md.uxucode-backup-'));
 }
 
-test('installer: creates AGENTS.md with standard mode by default', () => {
+test('installer: creates AGENTS.md with auto mode by default', () => {
   withWorkspace((workspace) => {
     const result = installProfile({ workspace });
     const content = fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8');
 
     assert.equal(result.action, 'created');
-    assert.match(content, /<!-- UXUCODE:MODE standard -->/);
+    assert.match(content, /<!-- UXUCODE:MODE auto -->/);
     for (const name of templateNames) {
       assert.ok(
         fs.readFileSync(path.join(workspace, name)).equals(
@@ -189,8 +189,8 @@ test('installer: preserves existing native workspace files byte-for-byte', () =>
   });
 });
 
-test('installer: supports all five modes without shared state', () => {
-  for (const mode of ['standard', 'lite', 'full', 'ultra', 'off']) {
+test('installer: supports all six modes without shared state', () => {
+  for (const mode of ['auto', 'standard', 'lite', 'full', 'ultra', 'off']) {
     withWorkspace((workspace) => {
       installProfile({ workspace, mode });
       const content = fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8');
@@ -375,5 +375,22 @@ test('installer: documented manual removal preserves all surrounding bytes', () 
     assert.ok(removed.subarray(0, original.length).equals(original));
     assert.equal(removed.includes(Buffer.from(BEGIN_MARKER)), false);
     assert.equal(removed.includes(Buffer.from(END_MARKER)), false);
+  });
+});
+
+test('installer: omitting --mode retains the workspace choice on preview and update', () => {
+  withWorkspace((workspace) => {
+    installProfile({ workspace, mode: 'ultra' });
+    const agents = path.join(workspace, 'AGENTS.md');
+    const original = fs.readFileSync(agents, 'utf8').replace('## Scope control', '## Old scope');
+    fs.writeFileSync(agents, original);
+    installProfile(parseArgs(['--workspace', workspace, '--dry-run']));
+    assert.equal(fs.readFileSync(agents, 'utf8'), original);
+    installProfile(parseArgs(['--workspace', workspace]));
+    const updated = fs.readFileSync(agents, 'utf8');
+    assert.match(updated, /<!-- UXUCODE:MODE ultra -->/);
+    assert.match(updated, /## Scope control/);
+    assert.throws(() => installProfile({ workspace, mode: '' }), /invalid mode/);
+    assert.equal(fs.readFileSync(agents, 'utf8'), updated);
   });
 });

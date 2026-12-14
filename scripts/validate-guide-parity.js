@@ -24,7 +24,7 @@ const definitions = [
     multilineCommandContracts: [
       '除 `mode` 和 `clean` 外，一般公开命令把命令入口和可选内联参数写在首行；后续行属于同一命令的任务正文。',
       '路由会保留任务正文内部换行，只去除无意义的首尾空白。',
-      '`mode` 仍严格只接受单行，并且必须只有一个 `standard|lite|full|ultra|off` 参数。',
+      '`mode` 仍严格只接受单行，并且必须只有一个 `auto|standard|lite|full|ultra|off` 参数。',
       '`clean` 也严格只接受单行：无参数仅做零写入预览，精确的 `apply` 才会在检查后执行；两者都不得追加多行任务正文。',
       '/uxu-code:audit inspect gates\n重点检查状态生命周期，\n不要修改文件。',
       '@audit inspect gates\n重点检查状态生命周期，\n不要修改文件。'
@@ -61,7 +61,7 @@ const definitions = [
     multilineCommandContracts: [
       '除 `mode` 和 `clean` 外，一般公開命令把命令入口和可選行內參數寫在首行；後續行屬於同一命令的任務正文。',
       '路由會保留任務正文內部換行，只移除無意義的首尾空白。',
-      '`mode` 仍嚴格只接受單行，並且必須只有一個 `standard|lite|full|ultra|off` 參數。',
+      '`mode` 仍嚴格只接受單行，並且必須只有一個 `auto|standard|lite|full|ultra|off` 參數。',
       '`clean` 也嚴格只接受單行：無參數只做零寫入預覽，精確的 `apply` 才會在檢查後執行；兩者都不得附加多行任務正文。',
       '/uxu-code:audit inspect gates\n重點檢查狀態生命週期，\n不要修改檔案。',
       '@audit inspect gates\n重點檢查狀態生命週期，\n不要修改檔案。'
@@ -98,7 +98,7 @@ const definitions = [
     multilineCommandContracts: [
       'Except for `mode` and `clean`, put a public command entry and any optional inline arguments on the first line; every following line is the same command\'s task body.',
       'Routing preserves line breaks inside the task body and removes only meaningless leading and trailing whitespace.',
-      '`mode` remains strictly single-line and must contain exactly one `standard|lite|full|ultra|off` argument.',
+      '`mode` remains strictly single-line and must contain exactly one `auto|standard|lite|full|ultra|off` argument.',
       '`clean` also remains strictly single-line: no argument is a zero-write preview, while exact `apply` executes only after review; neither command accepts a multiline task body.',
       '/uxu-code:audit inspect gates\nFocus on state lifecycle,\nand do not modify files.',
       '@audit inspect gates\nFocus on state lifecycle,\nand do not modify files.'
@@ -119,7 +119,7 @@ const definitions = [
   }
 ];
 const commands = ['help', 'reframe', 'spec', 'plan', 'build', 'debug', 'test', 'review', 'simplify', 'ship', 'mode', 'audit', 'debt', 'commit', 'compress', 'stats', 'status', 'clean'];
-const modes = ['standard', 'lite', 'full', 'ultra', 'off'];
+const modes = ['auto', 'standard', 'lite', 'full', 'ultra', 'off'];
 const environmentContracts = [
   [/项目环境/, /`\.venv\/`/, /构建、修复、测试或配置请求可授权所需的项目内环境修改/, /只读请求不得创建环境或安装依赖/, /仓库外环境变更/, /再取得明确授权/, /不是系统级沙箱/],
   [/專案環境/, /`\.venv\/`/, /建置、修復、測試或設定請求可授權所需的專案內環境修改/, /唯讀請求不得建立環境或安裝依賴/, /儲存庫外環境變更/, /再取得明確授權/, /不是系統級沙箱/],
@@ -348,8 +348,8 @@ guides.forEach((guide, index) => {
     if (!installCodex.includes(required)) failures.push(file + ': Codex CLI installation is missing ' + required);
   }
   for (const required of [
-    `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}" --mode standard --dry-run`,
-    `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}" --mode standard`
+    `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}" --dry-run`,
+    `node OpenClaw/scripts/install-profile.js --workspace "${definition.workspacePlaceholder}"`
   ]) {
     if (!installOpenClaw.includes(required)) failures.push(file + ': OpenClaw installation is missing ' + required);
   }
