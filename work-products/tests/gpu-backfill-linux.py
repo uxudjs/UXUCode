@@ -125,6 +125,85 @@ class Contracts(unittest.TestCase):
         self.assertEqual(reasons, {'dependent': 'dependencies_pending', 'large': 'GPU_memory_headroom'})
         self.assertEqual(sorted(base.rglob('*')), before)
 
+    def test_plan_defers_large_blockers_without_overbooking(self):
+        self.queue([gpu(free=11024), gpu('GPU-b', free=11024)])
+        jobs = [dict(job=self.request(job_id=name, memory_mib=memory, max_runtime_seconds=None,
+                                      resume={'enabled': True}), depends_on=[])
+                for name, memory in [('large', 10000), ('medium-a', 7000), ('medium-b', 7000),
+                                     ('small-a', 3000), ('small-b', 3000)]]
+        request = dict(action='plan', root=str(self.root), queue_id='queue', jobs=jobs)
+        answer = worker.dispatch(request)
+        self.assertEqual({row['job_id'] for row in answer['ready']}, {'medium-a', 'medium-b', 'small-a', 'small-b'})
+        self.assertEqual(answer['waiting'], [dict(job_id='large', reason='GPU_memory_headroom')])
+        for uuid in ('GPU-a', 'GPU-b'):
+            self.assertEqual(sorted(card['memory_mib'] for item in answer['ready']
+                                    for card in item['gpus'] if card['uuid'] == uuid), [3000, 7000])
+        self.assertEqual(worker.dispatch(dict(request, jobs=jobs[::-1])), answer)
+        self.assertFalse(list((self.root / '.gpubackfill/jobs').iterdir()))
+
+    def test_plan_can_defer_just_one_of_two_equally_large_jobs(self):
+        self.queue([gpu(free=13024), gpu('GPU-b', free=5024), gpu('GPU-c', free=10024)])
+        jobs = [dict(job=self.request(job_id='j' + str(i), memory_mib=memory, max_runtime_seconds=None,
+                                      resume={'enabled': True}), depends_on=[])
+                for i, memory in enumerate([9000, 5000, 1000, 9000, 6000])]
+        result = worker.dispatch(dict(action='plan', root=str(self.root), queue_id='queue', jobs=jobs))
+        self.assertEqual(sorted(g['memory_mib'] for job in result['ready'] for g in job['gpus']),
+                         [1000, 5000, 6000, 9000])
+
+    def test_plan_reuses_only_same_snapshot_path_comparisons(self):
+        self.queue([gpu(free=11024), gpu('GPU-b', free=11024)])
+        jobs = [dict(job=self.request(job_id='j' + str(i), memory_mib=memory, max_runtime_seconds=None,
+                                      resume={'enabled': True}), depends_on=[])
+                for i, memory in enumerate([10000, 7000, 7000, 3000, 3000, 2000])]
+        request = dict(action='plan', root=str(self.root), queue_id='queue', jobs=jobs)
+        with mock.patch.object(worker.disk, 'conflicts', wraps=worker.disk.conflicts) as conflicts:
+            self.assertEqual(len(worker.dispatch(request)['ready']), 4)
+            pairs = [(tuple(call.args[0]), tuple(call.args[1])) for call in conflicts.call_args_list]
+            self.assertGreater(len(pairs), 0)
+            self.assertEqual(len(pairs), len(set(pairs)))
+        for item in jobs:
+            item['job']['disk'] = jobs[0]['job']['disk']
+        self.assertEqual(len(worker.dispatch(request)['ready']), 1)
+
+    def test_probe_lists_only_matching_confirmed_queues_and_preserves_pause(self):
+        cards = [gpu(), gpu('GPU-b')]
+        self.queue(cards, gpu_uuids=['GPU-b'], allow_external=False)
+        worker.dispatch(dict(action='queue_control', root=str(self.root), queue_id='queue', paused=True))
+        probe = dict(action='probe', root=str(self.root))
+        first = worker.dispatch(probe)
+        self.assertEqual(first['confirmed_queues'], [
+            dict(queue_id='queue', gpu_uuids=['GPU-b'], allow_external=False, paused=True)])
+        cards[0]['index'] = 9
+        self.assertEqual(worker.dispatch(probe)['confirmed_queues'], first['confirmed_queues'])
+        cards[0]['name'] = 'changed device'
+        self.assertEqual(worker.dispatch(probe)['confirmed_queues'], [])
+        self.assertTrue(worker._paused(self.root / '.gpubackfill', 'queue'))
+
+    def test_compact_status_preserves_actionable_fields_and_full_evidence(self):
+        self.queue()
+        self.submit()
+        self.submit(self.request(job_id='other'))
+        path = self.root / '.gpubackfill/jobs/job/status.json'
+        full = worker._read(path)
+        full.update(status='needs_verification', recorded_status='waiting_resume', attempt=2,
+                    reason='worker_or_host_stopped', worker_release_id='b' * 64, runtime_seconds=41,
+                    gpu_uuids=['GPU-a'], last_admission_sample={'sampled_at': 123},
+                    last_attempt={'attempt': 2, 'returncode': 75, 'reason': 'GPU_memory_headroom'})
+        worker._write(path, full)
+        saved = path.read_bytes()
+        query = dict(action='status', root=str(self.root), job_id='job')
+        brief = worker.dispatch(dict(query, compact=True))
+        self.assertEqual(len(brief['jobs']), 1)
+        row = brief['jobs'][0]
+        for key in ('job_id', 'queue_id', 'attempt', 'request_id', 'worker_release_id', 'gpu_uuids',
+                    'status', 'recorded_status', 'reason', 'runtime_seconds'):
+            self.assertEqual(row[key], full[key])
+        self.assertNotIn('last_admission_sample', row)
+        self.assertEqual(worker.dispatch(query)['jobs'], [full])
+        self.assertEqual(path.read_bytes(), saved)
+        with self.assertRaises(ValueError):
+            worker.dispatch(dict(query, compact='yes'))
+
     def test_plan_checks_completed_dependencies_and_conflicting_write_paths(self):
         self.queue()
         self.submit(self.request(job_id='prerequisite'))

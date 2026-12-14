@@ -20,7 +20,13 @@ If you also use OpenClaw, you can apply UXUCode's execution and output policies 
 
 1. Choose and install a host in section 3.
 2. Run the shortest verification command in section 4.
-3. Choose a workflow from section 5 based on whether the scope needs definition first.
+3. In Claude Code or Codex, describe the task and its limits. Use a command from section 5 when you want a specific workflow.
+
+At session start, UXUCode tells the model to handle simple requests directly and otherwise select the skill that fits the current request. Ordinary messages add no routing prompt or classifier call. Choosing a workflow grants no permission to act.
+
+- “Review this change only” calls for findings and leaves the files untouched.
+- “Fix this bug and add a test” calls for reproduction, a minimal fix and verification.
+- “Design the smallest experiment to test this hypothesis. Hold off on running it” calls for a baseline, controls and a rejection criterion. Execution requires separate authorization.
 
 Claude Code uses `/uxu-code:<command>` and Codex uses `@<command>`. For example:
 
@@ -106,13 +112,17 @@ Start a new OpenClaw session after installation so it reloads the workspace file
 
 The plugins bundle a local stdio MCP without adding a public command. The client uses existing Node.js 20+ and OpenSSH. Tasks execute on Linux with NVIDIA GPUs through an existing absolute Python 3.8+ interpreter specified by the user; only the standard library is used, with no dependency installation. Each call takes `target: {host?, root, python}`: `host` is a configured SSH target, or omit it for local Linux; `root` is an existing absolute project directory and `python` is the absolute interpreter path. SSH host-key verification stays enabled. This MCP is not integrated with OpenClaw.
 
-Have the AI call `gpu_probe` to show every GPU's index, UUID, model, total/free memory, utilization, and processes, then ask you to select some or all cards. The AI must not select by default; all cards means the exact UUIDs you saw. Only after confirmation may it call `gpu_create_queue` with `gpu_uuids`, `inventory_id`, and `selection_confirmed: true`. Hardware inventory changes require a new selection. Busy cards may be selected; admission waits for capacity. Queues sharing GPUs must use the same server coordination root.
+`gpu_probe` lists the index, UUID, model, total and free memory, utilization and processes for every GPU. The AI shows the inventory and can reuse a specific queue only if you authorized it, it appears in `confirmed_queues` and it is unpaused. Ask if authorization or the queue is unclear. On first use or after hardware changes, you select some or all cards. All means exactly the UUIDs displayed. Only after confirmation may the AI call `gpu_create_queue` with `gpu_uuids`, `inventory_id` and `selection_confirmed: true`. Busy cards can wait for capacity. Queues sharing GPUs must use the same server coordination root.
 
-After the host loads an updated MCP, the next call to an existing project verifies the runtime and switches its `.gpubackfill/` release atomically. Running workers keep their original release. `gpu_status` or `gpu_probe` can continue previously authorized jobs in a native private coordination root when the target provably never started, or when a matching STOP, clean exit 75, checkpoint from that attempt, and remaining budget are available. Probe and status stay read-only on undeployed projects. Use `gpu_prepare` to prepare a release independently.
+After the host loads an updated MCP, the next call to an existing project verifies the runtime and switches its `.gpubackfill/` release atomically. Running workers keep their original release. `gpu_status` or `gpu_probe` can continue previously authorized jobs in a native private coordination root when the target provably never started, or when a matching STOP, clean exit 75, checkpoint from that attempt, and remaining budget are available. Probe and status stay read-only on undeployed projects. Use `gpu_prepare` to prepare a release independently. Routine calls need no separate `gpu_prepare`. Both `gpu_probe` and `gpu_status` return `active_release_id` on existing deployments. SSH requests compression and retains host key verification.
 
 Use `gpu_submit` with `queue_id`, `job_id`, the `command` argument array, `cwd`, `memory_mib`, `host_memory_mib`, `max_runtime_seconds`, `resume` and `disk`. Shared admission is the default within the approved cards' resource budgets. Before declaring `resume.stop_protocol: checkpoint_exit_75`, verify that the command handles STOP, saves complete state and exits 75. Use `resume.enabled: false` for an explicitly exclusive idle GPU. The submission is rejected when this choice or the shared protocol is missing. `allow_external: false` limits sharing to cooperating jobs. Multi-GPU requires existing sharding and a declared card count, per-card budget and compatible models.
 
 For multiple jobs, confirm dependencies, shared outputs and resources with the AI. Call `gpu_plan` on the confirmed `queue_id` with each `job` and its `depends_on` list. Use `[]` for independent jobs. `ready` gives a suggested concurrent group with GPU and memory placements. `waiting` gives reasons to wait. Submit the authorized ready jobs first. Once they are running, other authorized independent jobs can queue for capacity and use resources as they free up. Replan dependent jobs after their prerequisites succeed. Workers check live resources and leases again before launch.
+
+Planning tries constrained jobs first, small jobs first and a bounded set of orders that defer larger jobs. It prefers more jobs, breaking ties by total GPU memory requested. The suggestion reserves no resources, submits no new jobs and may miss the global optimum.
+
+For routine progress, call `gpu_status` with `compact: true`. The summary retains job identity, status, attempt, reason and available GPU and release details. For diagnosis or recovery, filter by `job_id` and omit `compact` to get the full record.
 
 In `gpu_status`, `active_release_id` identifies the project's current server release and `worker_release_id` identifies the release used by each worker. Status also includes the original `job_id`, `request_id`, `attempt`, and the stop and exit receipts. With explicit approval, `gpu_recover` can use `attempt: 0` for a verified unstarted submission. Some settled legacy resource stops require manual confirmation of the matching STOP, clean exit 75, same-attempt checkpoint and remaining time. Repeat confirmation returns the original recovery receipt. Unknown failures and hard-cap breaches require investigation.
 

@@ -310,6 +310,38 @@ for (const host of routerHosts) {
     }
   });
 
+  test(`${host.name} SessionStart selects by intent without requiring commands or granting approval`, () => {
+    const start = path.join(__dirname, '..', '..', host.name, 'hooks', 'uxu-session-start.js');
+    const { stdout, config, stateExists } = runHook(start, 'ultra');
+    const context = host.context(stdout);
+    assert.match(context, /optional commands.*no aliases/i);
+    assert.match(context, /simple or unrelated tasks directly/i);
+    assert.match(context, /plain requests/i);
+    assert.match(context, /GPUBackfill for authorized Linux NVIDIA jobs/i);
+    assert.match(context, /silently apply one matching UXUCode skill per step/i);
+    assert.match(context, /read-only review.*debug.*test.*reframe.*experiment/i);
+    assert.match(context, /never infer approval or expand scope/i);
+    assert.ok(context.includes(host.syntax));
+    assert.deepEqual(config, { mode: 'ultra' });
+    assert.equal(stateExists, false);
+  });
+
+  test(`${host.name} plain tasks stay silent and do not change config or state`, () => {
+    for (const prompt of [
+      '把這句話翻成英文。',
+      '只審查這個修復，不要改檔。',
+      '設計一個能推翻假設的最小實驗，先不要跑。',
+      '沿用已授權的 GPU 佇列，只規劃哪些任務可以並行。',
+      'Fix the failing test. Do not ship.',
+      'What does ' + host.prefix + 'build auto do?'
+    ]) {
+      const result = runPromptRouter(host, prompt);
+      assert.equal(result.stdout, '');
+      assert.deepEqual(result.config, { mode: 'standard' });
+      assert.equal(result.stateExists, false);
+    }
+  });
+
   test(`${host.name} multiline ordinary prompts produce no router output and no writes`, () => {
     const initialState = { currentTask: 'preserve this task', tests: 'not run' };
     const result = runPromptRouter(host, 'Please audit the gates.\nDo not modify files.', initialState);
@@ -545,6 +577,7 @@ test('both host mode policies expose the documented five-mode contract', () => {
     assert.equal(codex.resolveMode(mode), mode);
     assert.equal(codex.policyFor(mode), claude.policyFor(mode));
   }
+  assert.equal(codex.intentPolicy, claude.intentPolicy);
 });
 
 test('enabled modes retain safety and validation while preserving their distinct guidance', () => {
@@ -578,6 +611,8 @@ test('every Codex hook includes the configured mode policy', () => {
     for (const [script, input] of hooks) {
       const output = runCodexHook(path.join(__dirname, '..', '..', 'Codex', 'hooks', script), mode, input);
       assert.ok(output.hookSpecificOutput.additionalContext.includes(codex.policyFor(mode)));
+      assert.equal(output.hookSpecificOutput.additionalContext.split(codex.intentPolicy).length - 1,
+        Number(script === 'uxu-session-start.js'));
     }
   }
 });
@@ -594,6 +629,7 @@ test('every Claude hook includes the configured mode policy', () => {
       const output = runClaudeHook(path.join(__dirname, '..', '..', 'Claude', 'hooks', script), mode, input);
       const context = script === 'uxu-subagent-start.js' ? JSON.parse(output).hookSpecificOutput.additionalContext : output;
       assert.ok(context.includes(claude.policyFor(mode)));
+      assert.equal(context.split(claude.intentPolicy).length - 1, Number(script === 'uxu-session-start.js'));
     }
   }
 });

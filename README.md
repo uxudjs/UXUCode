@@ -67,6 +67,8 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 ## 第一次使用与验证
 
+在 Claude Code 或 Codex 中直接说「只审查这次修改，别改文件」即可。启动时载入的规则会提示模型按意图选择流程。日常使用无需输入命令。
+
 ### Claude Code
 
 在会话里运行 `/uxu-code:help`，确认命令目录已载入。
@@ -81,7 +83,11 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 ## GPUBackfill
 
-1. 确认 Linux NVIDIA 主机、协调根目录、已有绝对 Python 路径和获准的工作命令。远端目标在 `target` 中填已配置的 SSH `host`。用 `gpu_probe` 查询设备，由用户选择 GPU UUID，再将选择、`inventory_id` 和 `selection_confirmed: true` 交给 `gpu_create_queue`。
+直接说「沿用已授权的 `train` 队列，比较 A 和 B 能否并行，先别提交新作业」。无需记住工具名。
+
+新版 MCP 下次访问已部署的项目时会自动同步，正在运行的 worker 保持原版本。`gpu_probe` 和 `gpu_status` 可接续已授权且有恢复凭据的旧作业。日常进度可用 `compact: true`，诊断或恢复前用 `job_id` 查看完整状态。
+
+1. 确认 Linux NVIDIA 主机、协调根目录、现有 Python 的绝对路径和获准的命令。远端在 `target` 中填已配置的 SSH `host`。AI 用 `gpu_probe` 展示设备。只有用户授权的特定队列仍在 `confirmed_queues` 中且未暂停时，才沿用该队列。首次选卡或硬件变化时由用户选择 GPU，再把 UUID、`inventory_id` 和 `selection_confirmed: true` 交给 `gpu_create_queue`。
 2. 共用作业在所选卡的显存、主机内存、磁盘和租约均允许时准入。应用应能处理 STOP、完整落盘、以 `exit 75` 退出，并从原断点恢复。经验证后传 `resume.stop_protocol: checkpoint_exit_75`。只有手动断点的命令可明确用 `resume.enabled: false` 等待空闲独占卡。提交须声明显存上限、主机内存上限、时限、重试次数与独占写入目录的磁盘预算。
 
 **空白合成项目。** 在 Linux 主机准备已有 Python 的项目和独立输出目录。替换示例路径和预算，保留实际获准的参数。样例以整轮为提交单位，保留可核对重复计算成本的 `work.jsonl`，并以独占创建保护最终 `result.json`。代码通过 `GPU_BACKFILL_HELPER_DIR` 加载断点 helper，并在 STOP 时以 75 退出。可在经授权的隔离试跑中请求取消，核对其 STOP、断点和退出回执，再提交新的正式作业。样例使用合成计算，其资源数值仅供练习。
@@ -145,7 +151,7 @@ git pull --ff-only
 
 ### Codex CLI
 
-在系统终端更新并核对版本，再启动新会话。
+在系统终端更新并核对版本，再启动新会话。 如宿主提示 Hook 待信任，请先检查内容并确认。
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -227,6 +233,8 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 
 ## 第一次使用與驗證
 
+在 Claude Code 或 Codex 直接說「只審查這次修改，先別改檔」即可。啟動時載入的規則會提示模型依意圖選擇流程。日常使用無需輸入命令。
+
 ### Claude Code
 
 在工作階段執行 `/uxu-code:help`，確認已載入命令目錄。
@@ -241,7 +249,11 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 
 ## GPUBackfill
 
-1. 確認 Linux NVIDIA 主機、協調根目錄、既有 Python 的絕對路徑及核准的工作命令。遠端目標在 `target` 填入已設定的 SSH `host`。以 `gpu_probe` 查詢裝置，讓使用者選 GPU UUID，再把所選裝置、`inventory_id` 和 `selection_confirmed: true` 交給 `gpu_create_queue`。
+直接說「沿用已授權的 `train` 佇列，比較 A 和 B 能否並行，先別提交新作業」。不用記住工具名稱。
+
+新版 MCP 下次存取已部署的專案時會自動同步，執行中的 worker 保留原版本。`gpu_probe` 和 `gpu_status` 可接續已授權且有恢復憑據的舊作業。平常查進度可用 `compact: true`，診斷或恢復前用 `job_id` 查看完整狀態。
+
+1. 確認 Linux NVIDIA 主機、協調根目錄、既有 Python 的絕對路徑及核准的命令。遠端在 `target` 填入已設定的 SSH `host`。AI 用 `gpu_probe` 展示裝置。只有使用者授權的特定佇列仍在 `confirmed_queues` 中且未暫停時，才沿用該佇列。首次選卡或硬體變動時由使用者選擇 GPU，再把 UUID、`inventory_id` 和 `selection_confirmed: true` 交給 `gpu_create_queue`。
 2. 共用作業在所選卡的顯存、主機記憶體、磁碟與租約均許可時准入。應用程式需要處理 STOP、完整落盤、以 `exit 75` 結束，並從原斷點恢復。驗證後傳入 `resume.stop_protocol: checkpoint_exit_75`。只具手動斷點的命令可明示 `resume.enabled: false` 等待空閒卡獨占。提交須聲明顯存上限、主機記憶體上限、執行時限、重試次數，以及獨占寫入目錄的磁碟預算。
 
 **空白合成專案。** 在 Linux 主機準備已具 Python 的專案與獨立輸出目錄。替換範例路徑和預算，使用實際核准的值。範例以整輪為提交單位，把可核對重算成本的紀錄寫入 `work.jsonl`，並以獨占建立保護最終的 `result.json`。程式由 `GPU_BACKFILL_HELPER_DIR` 載入斷點 helper，收到 STOP 時以 75 結束。可在經授權的隔離試跑中請求取消，核對 STOP、斷點與退出回執後，再提交新的正式作業。範例使用合成計算，資源數值供練習。
@@ -305,7 +317,7 @@ git pull --ff-only
 
 ### Codex CLI
 
-在系統終端更新並核對版本，接著啟動新工作階段。
+在系統終端更新並核對版本，接著啟動新工作階段。 若宿主提示 Hook 待信任，請先檢查內容並確認。
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex
@@ -387,6 +399,8 @@ node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-ope
 
 ## First Use and Verification
 
+In Claude Code or Codex, try “Review this change without editing any files.” The startup instructions guide the model to choose a workflow from your request. Commands are optional.
+
 ### Claude Code
 
 Run `/uxu-code:help` to check the command catalog.
@@ -401,7 +415,11 @@ Start a new OpenClaw session. Confirm that the workspace loaded `AGENTS.md`, `SO
 
 ## GPUBackfill
 
-1. Confirm the Linux NVIDIA host, coordination root, existing absolute Python path and authorized command. For a remote target, supply its configured SSH `host` in `target`. Call `gpu_probe`, have the user choose GPU UUIDs, then pass those UUIDs, `inventory_id` and `selection_confirmed: true` to `gpu_create_queue`.
+Ask “Use my approved `train` queue to check whether A and B can run together. Hold off on new submissions.” No tool names are needed.
+
+The updated MCP automatically synchronizes existing deployments on the next call. Running workers keep their original release. `gpu_probe` and `gpu_status` can resume previously authorized jobs with verified recovery evidence. Use `compact: true` for progress and full `job_id` status for diagnosis or recovery.
+
+1. Confirm the Linux NVIDIA host, coordination root, existing absolute Python path and authorized command. For a remote target, supply its configured SSH `host` in `target`. The AI shows the devices with `gpu_probe`. Reuse only a specifically authorized, unpaused queue listed in `confirmed_queues`. On first use or after a hardware change, have the user select cards and pass their UUIDs, `inventory_id` and `selection_confirmed: true` to `gpu_create_queue`.
 2. Shared jobs fit into available GPU memory, host memory, disk and leases on the approved cards. Verify that the task obeys STOP, saves complete state, exits 75 and can restore that state. Declare `resume.stop_protocol: checkpoint_exit_75` after verification. A manual-checkpoint command can explicitly wait for an idle exclusive card with `resume.enabled: false`. Declare GPU and host memory caps, time and retry budgets, and disk budget for exclusive write directories.
 
 **Blank synthetic project.** Prepare a project with an existing Python interpreter and a separate output directory on the Linux host. Substitute your authorized paths and budgets. The sample imports the checkpoint helper from `GPU_BACKFILL_HELPER_DIR`, saves whole rounds on STOP and exits 75. Its `work.jsonl` logs partial work that might be replayed, and it creates `result.json` exclusively. You can cancel a separately authorized trial and check its STOP, checkpoint and exit receipt before submitting the real job. The workload and resource values below are synthetic.
@@ -465,7 +483,7 @@ After entering the Claude Code session, run:
 
 ### Codex CLI
 
-Run the update and check the version in a system terminal. Then start a new session.
+Run the update and check the version in a system terminal. Then start a new session. If the host requests hook approval, review the hooks before trusting them.
 
 ```powershell
 codex plugin add uxu-code@uxu-code-codex

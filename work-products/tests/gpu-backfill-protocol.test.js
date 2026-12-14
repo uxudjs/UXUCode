@@ -222,3 +222,24 @@ test('invalid JSON-RPC ids are not reflected as invalid response ids', async () 
     assert.equal(response.id, null);
   }
 });
+
+test('routine status uses the compact option only on request', async () => {
+  const { createHandler } = require(entry);
+  const calls = [];
+  const handle = createHandler(async (_target, request) => { calls.push(request); return { jobs: [] }; });
+  const init = await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+    protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'status-contract', version: '1' }
+  } });
+  assert.match(init.result.instructions, /specifically authorized.*unpaused.*confirmed_queues/i);
+  assert.match(init.result.instructions, /ask the user.*never select cards/i);
+  const status = extra => handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+    name: 'gpu_status', arguments: { target: { root: '/project', python: '/env/bin/python' }, job_id: 'sample', ...extra }
+  } });
+  assert.equal((await status({ compact: true })).result.isError, false);
+  assert.equal((await status({})).result.isError, false);
+  assert.equal((await status({ compact: 'yes' })).error.code, -32602);
+  assert.deepEqual(calls, [
+    { action: 'status', job_id: 'sample', compact: true },
+    { action: 'status', job_id: 'sample' }
+  ]);
+});

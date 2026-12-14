@@ -221,7 +221,7 @@ def main(envelope):
 
     if action in ("probe", "submit", "create_queue") or (action == "queue_control" and request["paused"] is False):
         resume_eligible(worker)
-    if action == "status" and release:
+    if action in ("probe", "status") and release:
         result["active_release_id"] = release.name
     return result
 

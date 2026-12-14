@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 
 const { readConfig, readState } = require('./hook-state');
-const { policyFor, resolveMode, workflowPolicy } = require('./mode-policy');
+const { intentPolicy, policyFor, resolveMode, workflowPolicy } = require('./mode-policy');
 
 const config = readConfig();
 const mode = resolveMode(config.mode);
 const state = readState();
 const context = [
   `UXUCode is active in ${mode} mode.`,
-  'Use only /uxu-code:<command> public entries and never infer aliases.',
+  'Optional commands use /uxu-code:<command> only. No aliases.',
+  intentPolicy,
   policyFor(mode),
   workflowPolicy,
   state.currentTask ? `Current task: ${state.currentTask}.` : '',

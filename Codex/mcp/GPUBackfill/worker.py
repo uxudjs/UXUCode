@@ -1,6 +1,7 @@
 """Linux NVIDIA backfill worker. Standard library; no test modes on the wire."""
 import csv
 import fcntl
+from functools import lru_cache
 import io
 import json
 import math
@@ -24,7 +25,7 @@ HOST_CRITICAL_SECONDS = 15
 STARTUP_TIMEOUT_SECONDS = 60
 PRESSURE_INSPECTION_TIMEOUT_SECONDS = 120
 PRODUCT = {'product': 'GPUBackfill', 'state_version': 2}
-RUNTIME_VERSION = '5.9.0'
+RUNTIME_VERSION = '5.11.0'
 TERMINAL = {'completed', 'failed', 'cancelled', 'needs_verification'}
 STORAGE_CHANGED = {'disk_filesystem_changed', 'disk_write_directory_changed'}
 RECOVERABLE_STOPS = ('GPU_memory_headroom', 'resource_or_ledger_unavailable: admission gate busy during inspection')
@@ -226,6 +227,11 @@ def _queue(base, identifier):
             or not isinstance(value['inventory_id'], str) or not re.fullmatch(r'[0-9a-f]{64}', value['inventory_id'])):
         raise ValueError('invalid queue ledger')
     return value
+
+
+def _queue_views(base, queue_id=None):
+    ids = [queue_id] if queue_id else [path.stem for path in sorted(_path(base / 'queues', base).glob('*.json'))]
+    return [dict(_queue(base, key), paused=_paused(base, key)) for key in ids]
 
 
 def _check_queue(base, request):
@@ -599,7 +605,7 @@ class Reservation:
         return True
 
 
-def _capacities(request, sample, active, note_wait=None):
+def _capacities(request, sample, active, note_wait=None, *, conflicts=disk.conflicts):
     if _inventory(sample['gpus']) != request['inventory_id']:
         raise ValueError('hardware inventory changed; select again')
     host = _host_reservations(sample, active)
@@ -613,7 +619,8 @@ def _capacities(request, sample, active, note_wait=None):
         if note_wait is not None:
             note_wait('disk_free_mib_headroom')
         return []
-    if any(disk.conflicts(request['disk']['paths'], r['disk']['paths']) for r in active):
+    paths = tuple(request['disk']['paths'])
+    if any(conflicts(paths, tuple(r['disk']['paths'])) for r in active):
         if note_wait is not None:
             note_wait('disk_write_path_reserved')
         return []
@@ -1115,12 +1122,12 @@ def _dependency_completed(base, job_id):
         return False
 
 
-def _pack_jobs(jobs, sample, active):
+def _pack_jobs(jobs, sample, active, conflicts):
     planned = list(active)
     ready, waiting = [], []
     for job in jobs:
         reasons = []
-        candidates = _capacities(job, sample, planned, reasons.append)
+        candidates = _capacities(job, sample, planned, reasons.append, conflicts=conflicts)
         gpus, unavailable = _placement(job, candidates)
         if unavailable:
             waiting.append(dict(job_id=job['job_id'], reason=reasons[0] if reasons else unavailable))
@@ -1133,6 +1140,33 @@ def _pack_jobs(jobs, sample, active):
                             exclusive=not job['resume']['enabled'], host_memory_mib=_host_budget(job),
                             disk=job['disk']))
     return ready, waiting
+
+
+def _best_packing(eligible, sample, active):
+    def priority(job):
+        return -job['gpu_count'], job['resume']['enabled'], -max(_gpu_budgets(job))
+
+    def score(plan):
+        return len(plan[0]), sum(gpu['memory_mib'] for item in plan[0] for gpu in item['gpus'])
+
+    # Only lexical path conflicts are invariant across orders of this snapshot.
+    conflicts = lru_cache(maxsize=1024)(disk.conflicts)
+    constrained = sorted(eligible, key=lambda job: (priority(job), job['job_id']))
+    best = _pack_jobs(constrained, sample, active, conflicts)
+    if not best[0] or not best[1]:
+        return best
+    compact = sorted(eligible, key=lambda job: (sum(_gpu_budgets(job)), _host_budget(job), job['job_id']))
+    if compact != constrained:
+        best = max(best, _pack_jobs(compact, sample, active, conflicts), key=score)
+    # A partial prefix can unblock a pair even when two large jobs tie.
+    if priority(constrained[0]) == priority(constrained[-1]):
+        return best
+    for index in range(1, len(constrained)):
+        if not best[1]:
+            break
+        order = constrained[index:] + constrained[:index]
+        best = max(best, _pack_jobs(order, sample, active, conflicts), key=score)
+    return best
 
 
 def _plan_queue(root, base, request):
@@ -1189,11 +1223,7 @@ def _plan_queue(root, base, request):
             allocation['host_admission_mib'] = job[HOST_ESTIMATE_FIELD]['estimate_mib']
         eligible.append(allocation)
 
-    constrained = sorted(eligible, key=lambda job: (-job['gpu_count'], job['resume']['enabled'],
-                                                     -max(_gpu_budgets(job)), job['job_id']))
-    compact = sorted(eligible, key=lambda job: (sum(_gpu_budgets(job)), _host_budget(job), job['job_id']))
-    ready, short_on_resources = max((_pack_jobs(order, current, active) for order in (constrained, compact)),
-                                    key=lambda plan: (len(plan[0]), sum(gpu['memory_mib'] for item in plan[0] for gpu in item['gpus'])))
+    ready, short_on_resources = _best_packing(eligible, current, active)
     return dict(queue_id=queue['queue_id'], inventory_id=queue['inventory_id'], host_memory=_host_reservations(current, active), ready=ready,
                 waiting=waiting + short_on_resources)
 
@@ -1771,10 +1801,15 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
     if not isinstance(request, dict) or 'action' not in request or 'root' not in request:
         raise ValueError('action and root are required')
     action, root = request['action'], _path(request['root'], directory=True)
+    base = _base(root, create=action == 'create_queue')
     if action == 'probe':
         cards = snapshot(root)['gpus']
-        return dict(gpus=cards, inventory_id=_inventory(cards))
-    base = _base(root, create=action == 'create_queue')
+        inventory = _inventory(cards)
+        visible = {card['uuid'] for card in cards}
+        confirmed = [dict(queue_id=q['queue_id'], gpu_uuids=q['gpu_uuids'], allow_external=q['allow_external'],
+                          paused=q['paused']) for q in _queue_views(base)
+                     if q['inventory_id'] == inventory and set(q['gpu_uuids']) <= visible]
+        return dict(gpus=cards, inventory_id=inventory, confirmed_queues=confirmed)
     if action == 'create_queue':
         if request.get('selection_confirmed') is not True:
             raise ValueError('explicit user GPU selection confirmation is required')
@@ -1842,6 +1877,9 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
     if action == 'recover':
         return _recover(root, base, request, release_dir, prepare_release)
     if action == 'status':
+        compact = request.get('compact', False)
+        if type(compact) is not bool:
+            raise ValueError('compact must be a boolean')
         queues, jobs = [], []
         if not base.exists():
             return dict(queues=queues, jobs=jobs)
@@ -1849,10 +1887,7 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
         job_id = _id(request['job_id']) if 'job_id' in request else None
         active = _active(base)
         disk_status = _disk_status(root, active=active)
-        paths = [base / 'queues' / (queue_id + '.json')] if queue_id else sorted((base / 'queues').glob('*.json'))
-        for path in paths:
-            queue = _queue(base, path.stem)
-            queues.append(dict(queue, paused=_paused(base, path.stem)))
+        queues = _queue_views(base, queue_id)
         directories = ([base / 'jobs' / job_id] if job_id else
                        sorted((base / 'jobs').iterdir()) if (base / 'jobs').exists() else [])
         for directory in directories:
@@ -1911,9 +1946,14 @@ def dispatch(request, release_dir=None, *, prepare_release=None):
                                              reason='worker_or_host_stopped')
                         finally:
                             lease.close()
-            live = next((r for r in active if r['job_id'] == directory.name), None)
-            if live is not None:
-                value = dict(value, disk=dict(disk_status, effective=_disk_view(live['disk'])))
+            if compact:
+                fields = ('job_id', 'queue_id', 'request_id', 'attempt', 'status', 'recorded_status', 'reason',
+                          'runtime_seconds', 'gpu_uuids', 'worker_release_id', 'launch_release_id')
+                value = {key: value[key] for key in fields if key in value}
+            else:
+                live = next((r for r in active if r['job_id'] == directory.name), None)
+                if live is not None:
+                    value = dict(value, disk=dict(disk_status, effective=_disk_view(live['disk'])))
             jobs.append(value)
         return dict(queues=queues, jobs=jobs, disk=disk_status)
     if action == 'cancel':

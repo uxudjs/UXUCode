@@ -1,20 +1,21 @@
 ---
 name: using-uxucode
-description: Internal router that selects the smallest applicable UXUCode workflow for the current task.
+description: Select one UXUCode workflow by intent for the current step.
 user-invocable: false
 ---
 
 # UXUCode Routing
 
-Select only the public workflow needed for the current phase:
-- challenge the problem framing and design a falsification experiment → `reframe`
+Honor explicit commands without aliases. Handle simple or unrelated tasks directly. Otherwise choose silently. Never infer approval, expand scope or advance without a request.
+
+- challenge assumptions or design an experiment → `reframe` with a baseline, minimal experiment and rejection criterion
+- authorized Linux NVIDIA jobs → GPUBackfill, probe first and reuse only the specifically approved queue on matching hardware
 - unclear or high-risk feature → `spec`
-- approved specification, clear multi-step request or thorough debug evidence → `plan`
-- approved task → `build`
-- observed defect → `debug`
-- test work → `test`
-- misplaced UXUCode process artifacts → `clean`
-- completed implementation → `review`, optionally `simplify`, then `ship`
+- planning from an approved specification, clear multi-step request or thorough debug evidence → `plan`
+- implement an approved task → `build`
+- fix a failure → `debug`
+- testing → `test`
+- inspect changes or complexity → read-only `review` or `audit`
+- misplaced workflow files → `clean` preview
 
-Apply `implementation-policy` and `output-policy` according to the current mode. Create every workflow, plan, task, review, and ship file only under `work-products/`, and every test file under `work-products/tests/`. Test artifacts must use relative paths from their final location instead of machine-specific absolute paths. Never infer a legacy command or compatibility alias. Do not invoke `ship` before implementation is complete.
-
+Apply `implementation-policy` and `output-policy` by mode. Store workflow files only in `work-products/` and tests in `work-products/tests/` with paths relative to their final location, never machine-specific absolute paths. Use `ship` only for completed work on request.

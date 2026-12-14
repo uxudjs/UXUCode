@@ -39,7 +39,7 @@ function buildLaunch(target, bootstrap, platform = process.platform) {
   if (target.host) {
     return {
       command: 'ssh',
-      args: ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
+      args: ['-T', '-o', 'Compression=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes',
         '--', target.host, `${quote(target.python)} -I -B -c ${quote(bootstrap)}`]
     };
   }

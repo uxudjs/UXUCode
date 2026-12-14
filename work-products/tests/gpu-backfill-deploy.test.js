@@ -27,6 +27,7 @@ test('SSH launch keeps user data out of the command and enforces known host keys
   assert.equal(launch.command, 'ssh');
   assert.ok(launch.args.includes('StrictHostKeyChecking=yes'));
   assert.ok(launch.args.includes('BatchMode=yes'));
+  assert.ok(launch.args.includes('Compression=yes'));
   assert.equal(launch.args.at(-2), target.host);
   assert.ok(!launch.args.at(-1).includes(target.root));
   assert.ok(launch.args.at(-1).startsWith("'/srv/env/bin/python' -I -B -c '"));
@@ -218,6 +219,8 @@ test('the next status syncs an owned project and an older controller cannot repl
   current['worker.py'] = "RUNTIME_VERSION = '5.9.0'\n" + current['worker.py'];
   assert.equal(rpc(item, 'prepare', old).updated, true);
   const pointer = path.join(item.directory, '.gpubackfill/current.json');
+  const probe = rpc(item, 'probe', current);
+  assert.equal(probe.active_release_id, transport.bundleIdentity(current));
   const latest = rpc(item, 'status', current);
   assert.equal(latest.version, 2);
   const id = transport.bundleIdentity(current);

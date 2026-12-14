@@ -20,7 +20,13 @@ UXUCode 為 Claude Code 和 Codex 提供同一套軟體工程工作流程，協�
 
 1. 按第 3 節選擇並安裝宿主。
 2. 按第 4 節執行最短驗證命令。
-3. 根據任務是否需要先明確範圍，選擇第 5 節的工作流程。
+3. 在 Claude Code 或 Codex 直接描述任務與限制。需要指定流程時再用第 5 節的命令。
+
+工作階段啟動時，UXUCode 提示模型直接處理簡單請求，其餘依意圖選擇目前需要的技能。一般訊息不會觸發額外的分類請求或追加路由提示。選擇流程不會授予操作權限。
+
+- 「只審查這次改動」只回報問題，保留檔案原樣。
+- 「修復這個錯誤並補測試」先重現問題，再做最小修復並驗證。
+- 「用最少的實驗檢驗這個假設，先別跑」先列出基準、控制變因和否證條件，等待執行授權。
 
 Claude Code 使用 `/uxu-code:<command>`，Codex 使用 `@<command>`。例如：
 
@@ -106,13 +112,17 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 
 外掛內建本地 stdio MCP，不新增公開命令。用戶端使用既有 Node.js 20+ 和 OpenSSH；執行端為 Linux + NVIDIA，使用使用者指定的現存絕對 Python 3.8+ 直譯器，僅用標準函式庫，不安裝依賴。每次呼叫傳入 `target: {host?, root, python}`：`host` 是已設定的 SSH 目標，省略時為 Linux 本機；`root` 是現存絕對專案目錄，`python` 是直譯器絕對路徑。保留 SSH 主機金鑰驗證。OpenClaw 不接入此 MCP。
 
-先讓 AI 呼叫 `gpu_probe` 列出全部 GPU 的序號、UUID、型號、總/閒置顯存、使用率和程序，再詢問你選擇若干卡或全選。AI 不能預設選擇；全選固定為你看到的 UUID 集合。確認後才用 `gpu_create_queue` 提交所選 `gpu_uuids`、`inventory_id` 和 `selection_confirmed: true`；硬體清單變化需重新選擇，忙卡可選但資源不足時等待。相同 GPU 的佇列使用同一伺服器協調根目錄。
+`gpu_probe` 會列出所有 GPU 的序號、UUID、型號、總顯存、閒置顯存、使用率和程序。AI 應展示清單，只有你已授權的特定佇列仍在 `confirmed_queues` 中且未暫停，才可沿用。缺少授權或有歧義時先詢問。首次選卡或硬體變動時由你選擇部分或全部 GPU，全選只涵蓋目前清單中的 UUID。確認後才用 `gpu_create_queue` 提交 `gpu_uuids`、`inventory_id` 和 `selection_confirmed: true`。忙卡可選，准入時等待資源。共用 GPU 的佇列須使用同一伺服器協調根目錄。
 
-宿主載入新版 MCP 後，下次呼叫既有專案會驗證並原子切換該專案 `.gpubackfill/` 的發行版本。已執行的 worker 繼續使用原版本。`gpu_status` 或 `gpu_probe` 可自動接回原生私有協調根中已有授權的舊版工作，前提是能證明目標從未啟動，或具備相符的 STOP、退出碼 75、同次斷點和剩餘預算。未部署的專案仍可唯讀探測。`gpu_prepare` 用於單獨準備發行。
+宿主載入新版 MCP 後，下次呼叫既有專案會驗證並原子切換該專案 `.gpubackfill/` 的發行版本。已執行的 worker 繼續使用原版本。`gpu_status` 或 `gpu_probe` 可自動接回原生私有協調根中已有授權的舊版工作，前提是能證明目標從未啟動，或具備相符的 STOP、退出碼 75、同次斷點和剩餘預算。未部署的專案仍可唯讀探測。`gpu_prepare` 用於單獨準備發行。日常呼叫無需先執行 `gpu_prepare`。已部署的專案在 `gpu_probe` 和 `gpu_status` 中回傳 `active_release_id`。SSH 會請求壓縮，仍會驗證主機金鑰。
 
 用 `gpu_submit` 提交 `queue_id`、`job_id`、參數陣列 `command`、`cwd`、`memory_mib`、`host_memory_mib`、`max_runtime_seconds`、`resume` 和 `disk`。預設在所選 GPU 的核准額度內共用。命令完成 STOP、完整斷點和退出碼 75 的驗證後，宣告 `resume.stop_protocol: checkpoint_exit_75`。需要閒置卡獨占時，明示 `resume.enabled: false`。缺少選擇或共用協定會在提交階段拒絕。佇列的 `allow_external: false` 將共用限制為受協調的作業。多卡須有既有顯存切分、宣告卡數、逐卡額度與相容型號。
 
 多個任務先和 AI 核對依賴、共用輸出及各自的資源預算。用已確認的 `queue_id` 呼叫 `gpu_plan`，每筆填 `job` 和 `depends_on`，獨立任務填 `[]`。`ready` 是當下建議一起提交的組合，包含建議 GPU 與准入顯存，`waiting` 提供理由。在原授權內先提交 `ready` 作業。只等資源的獨立作業可在首批進入執行後排隊，讓 worker 自行填補釋出的空檔。有依賴的作業等前置作業成功後再規劃。實際啟動前會重新確認資源及租約。
+
+規劃會比較限制較多的任務優先、小任務優先和有限種將大任務後移的順序，優先多排任務，同數量時優先滿足更多顯存需求。結果是建議，不保證全域最佳，也不預留資源或提交新作業。
+
+平常查進度可給 `gpu_status` 傳入 `compact: true`。摘要保留任務、狀態、嘗試次數、原因和可用的 GPU 與版本資訊。診斷或恢復前依 `job_id` 查詢，省略 `compact` 以讀取完整紀錄。
 
 `gpu_status` 的 `active_release_id` 是伺服器專案的目前發行，`worker_release_id` 是個別 worker 實際使用的發行。也可查詢原 `job_id`、`request_id`、`attempt`、停止與退出回執。需要人工確認時，具備證據的未啟動工作可在授權後以 `gpu_recover` 的 `attempt: 0` 接回。部分舊版資源停止須經人工確認相符的 STOP、退出碼 75、同次斷點和剩餘時間。重送確認會回傳原恢復回執。未知中斷與實際超額須核查。
 

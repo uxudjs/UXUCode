@@ -13,7 +13,7 @@ const binary = process.env.UXUCODE_CODEX_BINARY;
 test('native Codex loads the installed GPUBackfill manifest and discovers its tools', {
   skip: !binary && 'set UXUCODE_CODEX_BINARY to the exact native Codex executable',
   timeout: 60000
-}, async () => {
+}, async (t) => {
   assert.ok(path.isAbsolute(binary), 'use the exact native executable, not a shell shim');
   const temporaryRoot = path.join(__dirname, '.tmp');
   fs.mkdirSync(temporaryRoot, { recursive: true });
@@ -36,11 +36,19 @@ test('native Codex loads the installed GPUBackfill manifest and discovers its to
     fs.cpSync(path.join(root, 'Codex'), plugin, { recursive: true });
     fs.mkdirSync(codexHome);
     fs.writeFileSync(path.join(codexHome, 'config.toml'),
-      `[marketplaces.uxu-code-codex]\nsource_type = "local"\nsource = ${JSON.stringify(plugin.replace(/\\/g, '/'))}\n\n[plugins."uxu-code@uxu-code-codex"]\nenabled = true\n`);
-    const env = { ...process.env, CODEX_HOME: codexHome };
-    const installed = spawnSync(binary, ['plugin', 'add', 'uxu-code@uxu-code-codex', '--json'], {
+      `[marketplaces.uxu-code-codex]\nsource_type = "local"\nsource = ${JSON.stringify(plugin.replace(/\\/g, '/'))}\n`);
+    const temporary = path.join(fixture, 'tmp');
+    fs.mkdirSync(temporary);
+    const env = { ...process.env, CODEX_HOME: codexHome, TEMP: temporary, TMP: temporary };
+    const install = () => spawnSync(binary, ['plugin', 'add', 'uxu-code@uxu-code-codex', '--json'], {
       cwd: fixture, env, encoding: 'utf8', windowsHide: true, timeout: 20000
     });
+    let installed = install();
+    if (process.platform === 'win32' && installed.status === 1 &&
+        /failed to activate plugin cache entry: .*\(os error 5\)/.test(installed.stderr)) {
+      t.diagnostic('Windows denied cache activation. Retrying the isolated plugin install once.');
+      installed = install();
+    }
     assert.equal(installed.status, 0, installed.stderr || installed.error?.message);
     const receipt = JSON.parse(installed.stdout);
     assert.equal(receipt.pluginId, 'uxu-code@uxu-code-codex');
@@ -84,6 +92,8 @@ test('native Codex loads the installed GPUBackfill manifest and discovers its to
       'gpu_queue_control', 'gpu_recover', 'gpu_status', 'gpu_submit'
     ]);
     assert.equal(gpu.tools.gpu_status.annotations.readOnlyHint, false);
+    assert.equal(gpu.tools.gpu_status.inputSchema.properties.compact.default, false);
+    assert.match(gpu.tools.gpu_probe.description, /confirmed_queues/);
     assert.match(gpu.tools.gpu_status.description, /continue.*checkpointed/i);
     assert.deepEqual(gpu.tools.gpu_plan.inputSchema.properties.jobs.items.required, ['job', 'depends_on']);
     const planJob = gpu.tools.gpu_plan.inputSchema.properties.jobs.items.properties.job;
