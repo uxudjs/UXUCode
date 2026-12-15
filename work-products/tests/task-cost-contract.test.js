@@ -9,6 +9,17 @@ const test = require('node:test');
 const root = path.resolve(__dirname, '../..');
 const hosts = ['Claude', 'Codex'];
 const helper = 'skills/stats/scripts/compare-usage.js';
+const definitionScript = 'skills/using-uxucode/scripts/one-definition.js';
+
+test('both routing skills ship and describe the same single-definition filter', () => {
+  const [claude, codex] = hosts.map(host => {
+    const skill = fs.readFileSync(path.join(root, host, 'skills/using-uxucode/SKILL.md'), 'utf8');
+    assert.match(skill, /one function.*duplicates.*scripts\/one-definition\.js/);
+    assert.match(skill, /impact or multiple definitions keep full results/);
+    return fs.readFileSync(path.join(root, host, definitionScript), 'utf8');
+  });
+  assert.equal(claude, codex);
+});
 
 function compare(host, input) {
   const temp = path.join(__dirname, '.tmp');
@@ -43,6 +54,47 @@ const pairs = [
 ];
 
 for (const host of hosts) {
+  test(host + ' keeps only an explicitly requested, complete CodeGraph definition', () => {
+    const script = path.join(root, host, definitionScript);
+    const select = require(script);
+    const file = 'src/範例 module.js';
+    const block = (name) => [
+      '**load** (function)', '', '**Location:** ' + name + ':8', '**Signature:** `()`', '',
+      '```javascript', '8\tfunction load() {\r', '9\t  return read();\r', '10\t}', '```',
+      '**Trail — codegraph_node any of these to follow it (no Read needed)**',
+      '**Calls →** read (src/io.js:3)', '**Called by ←** parse (src/index.js:12, 18)'
+    ].join('\n');
+    const head = '**2 definitions named "load"**\nReturning 2 in full — pick the one you need (no Read required).\n\n';
+    const other = 'backup/' + file;
+    const text = head + block(other) + '\n\n---\n\n' + block(file) + '\n';
+    const expected = '**Exact path (1 of 2 definitions)**\n\n' + block(file) + '\n';
+    assert.equal(select(text, 'load', file), expected);
+    assert.equal(select(text, 'load', other), expected.replace(file, other));
+    const crlf = input => input.replace(/\r?\n/g, '\r\n');
+    assert.equal(select(crlf(text), 'load', file), crlf(expected));
+    for (const input of [block(file), text.replace(other, file), text.replace(other, 'src/./module.js'),
+      text.replace(other, file.toUpperCase()), text.replace('read (', 'WARNING unknown format ('),
+      text.replace('Returning 2', 'Returning 1'), text.replace('9\t', '19\t'),
+      text.replace('**load**', '**different**'), text.replace('```javascript', '```markdown\n```'),
+      text.replace('**Calls', 'WARNING: stale index\n**Calls'), text.replace('read();', 'truncated'),
+      text.replace('read (', '+2 more read ('), '⚠ changed on disk\n' + text,
+      text + 'unrecognized diagnostic\n', text + '---\n' + block(file)]) {
+      assert.equal(select(input, 'load', file), input);
+    }
+    for (const requested of ['', './' + file, '/' + file, 'SRC/範例 module.js', 'missing.js', '../' + file]) {
+      assert.equal(select(text, 'load', requested), text);
+    }
+    assert.equal(select(text, 'another', file), text);
+    const invoke = (args, input) => spawnSync(process.execPath, [script, ...args], { input, windowsHide: true });
+    const result = invoke(['load', file], text);
+    assert.equal(result.status, 0);
+    assert.deepEqual(result.stdout, Buffer.from(expected));
+    assert.deepEqual(invoke([], text).stdout, Buffer.from(text));
+    const binary = Buffer.concat([Buffer.from(text), Buffer.from([0xff])]);
+    assert.deepEqual(invoke(['load', file], binary).stdout, binary);
+    assert.notEqual(invoke(['load', file], '').status, 0);
+  });
+
   test(host + ' compares measured task costs including failed work', () => {
     const result = compare(host, { pairs });
     assert.equal(result.status, 0, result.stderr);

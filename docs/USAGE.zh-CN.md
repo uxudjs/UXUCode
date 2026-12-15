@@ -268,6 +268,16 @@ Claude Code 和 Codex 在启动时读取模式。没有有效配置时使用 `au
 
 建议搭配安装 [CodeGraph](https://github.com/colbymchenry/codegraph) 插件。在已有 `.codegraph/` 索引的项目中，已知符号和文件时优先用 `codegraph node SYMBOL --file PATH`，探索调用关系时用 `codegraph_explore` 并从 `maxFiles: 1` 开始。按路径核对同名定义，复用已返回的源码。缺少工具、索引或证据时按需读取原文件。不会自动创建或同步索引。一般对话不查询，实际节省量取决于任务。
 
+从仓库根目录使用 `src/file.js` 这样的相对路径，省略 `./` 和开头的斜线。只需要一个函数且预计会有同名副本时，可以将首次查询的输出传给随插件提供的筛选脚本。它仅保留完全匹配的目标区块并标明定义总数。格式未知、路径有歧义或存在警告时保留原文。分析影响范围或查找所有定义时跳过筛选，并核对回调和动态调用。
+
+在已建立索引的 UXUCode Git 仓库中，可以在 Bash 运行以下示例。核对两个命令的退出状态和返回的路径。
+
+```bash
+codegraph node readConfig --file Codex/hooks/hook-state.js |
+  node Codex/skills/using-uxucode/scripts/one-definition.js readConfig Codex/hooks/hook-state.js
+printf '%s\n' "${PIPESTATUS[@]}"
+```
+
 无论选择哪种模式，正确性和安全始终优先。删除、迁移、认证、支付、权限、部署、架构和回滚等高风险场景会恢复完整说明。
 
 ## 8. 生成文件位置

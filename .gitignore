@@ -1,5 +1,4 @@
 # Local UXUCode workflow artifacts
-/.venv/
 /work-products/*
 !/work-products/SPEC.md
 !/work-products/plan.md
@@ -8,6 +7,24 @@
 !/work-products/tests/
 !/work-products/tests/**
 /work-products/tests/.tmp/
+/work-products/tests/.cache/
 /work-products/tests/verify-plan-fast-repository-prestate.js
 /work-products/tests/plan-fast-host-artifacts/prestate/
 /work-products/tests/plan-fast-host-artifacts/runs/
+
+# Apply after the test allowlist so nested caches and local settings stay private.
+/.codegraph/*
+!/.codegraph/.gitignore
+/.uxucode-state.json
+/.venv/
+__pycache__/
+*.py[co]
+.pytest_cache/
+node_modules/
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+.DS_Store
+Thumbs.db

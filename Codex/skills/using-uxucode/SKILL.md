@@ -8,18 +8,20 @@ user-invocable: false
 
 Honor explicit commands without aliases. Handle simple or unrelated tasks directly. Otherwise choose silently. Never infer approval, expand scope or advance without a request.
 
-- challenge assumptions or design an experiment → `reframe` with a matched baseline, one isolated change and a rejection criterion
-- authorized Linux NVIDIA jobs → GPUBackfill, probe first and verify the approved queue identity and GPU UUID before planning or reusing it
+- challenge assumptions or experiment → `reframe` with a matched baseline, one variable and a rejection criterion
+- authorized Linux NVIDIA jobs → GPUBackfill. Probe and verify approved queue identity and GPU UUID before planning or reuse
 - unclear or high-risk feature → `spec`
-- planning from an approved specification, clear multi-step request or thorough debug evidence → `plan`
-- implement an approved task → `build`
-- fix a failure → `debug`
-- testing → `test`
+- approved specification, clear multi-step request or thorough debug evidence → `plan`
+- approved implementation → `build`
+- failures → `debug`
+- tests → `test`
 - inspect changes or complexity → read-only `review` or `audit`
 - misplaced workflow files → `clean` preview
 
-In `auto`, start with the smallest decisive check. Expand to affected callers on failure, incomplete evidence or risk. Keep direct answers short, explain examples when teaching and preserve risk, authorization and rollback details.
+In `auto`, start with the smallest decisive check. Expand to callers on risk, gaps or failure. Answer briefly, teach by example and preserve risk, authorization and rollback details.
 
-For indexed code, start with `codegraph node SYMBOL --file PATH` for a known definition. For discovery, use `codegraph_explore` with the repository path, precise terms and `maxFiles: 1` (CLI `codegraph explore --max-files 1`). Match the exact file path and reuse returned source and call paths. Follow relevant callers for review, failing paths for debug and uncovered branches for tests. If unavailable, incomplete or stale, read only the missing current lines. Never install, index or sync automatically. Verify changes with actual diffs and tests.
+Indexed code only. From repo root use `codegraph node NAME --file PATH` with repo-relative paths like `src/file.js` (no `./` or leading slash). Discover with `codegraph_explore` using path, terms and `maxFiles: 1`. Reuse exact source and call paths. Check missing or stale evidence locally. Never auto-install, index or sync.
 
-Apply `implementation-policy` and `output-policy` by mode. Store workflow files only in `work-products/` and tests in `work-products/tests/` with paths relative to their final location, never machine-specific absolute paths. Use `ship` only for completed work on request.
+For one function with likely duplicates, pipe directly to `node "<skill directory>/scripts/one-definition.js" NAME PATH`. Preserve errors. Check both exit codes. For impact or multiple definitions keep full results and check callers and dynamic uses. Trace failures and uncovered branches. Verify diffs and tests.
+
+Apply `implementation-policy` and `output-policy` by mode. Workflow only in `work-products/`. Tests in `work-products/tests/` use destination-relative paths, never machine-specific absolute paths. Use `ship` only for completed work on request.

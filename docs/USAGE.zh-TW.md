@@ -268,6 +268,16 @@ Claude Code 和 Codex 在啟動時讀取模式。沒有有效設定時使用 `au
 
 建議搭配安裝 [CodeGraph](https://github.com/colbymchenry/codegraph) 外掛。在已有 `.codegraph/` 索引的專案中，已知符號和檔案時優先用 `codegraph node SYMBOL --file PATH`，探索呼叫關係時用 `codegraph_explore` 並從 `maxFiles: 1` 開始。按路徑核對同名定義，重用已回傳的原始碼。缺少工具、索引或證據時按需讀取原始檔。不會自動建立或同步索引。一般對話不查詢，實際節省量取決於任務。
 
+從儲存庫根目錄使用 `src/file.js` 這樣的相對路徑，省略 `./` 和開頭的斜線。只需要一個函式且預期會有同名副本時，可以將首次查詢的輸出傳給外掛附帶的篩選程式。它只保留完全符合的目標區塊並標明定義總數。格式未知、路徑有歧義或出現警告時保留原文。分析影響範圍或查找所有定義時跳過篩選，並核對回呼和動態呼叫。
+
+在已有索引的 UXUCode Git 儲存庫中，可以用 Bash 執行以下範例。核對兩個指令的結束狀態和回傳的路徑。
+
+```bash
+codegraph node readConfig --file Codex/hooks/hook-state.js |
+  node Codex/skills/using-uxucode/scripts/one-definition.js readConfig Codex/hooks/hook-state.js
+printf '%s\n' "${PIPESTATUS[@]}"
+```
+
 無論選擇哪種模式，正確性和安全始終優先。刪除、遷移、認證、付款、權限、部署、架構和復原等高風險場景會恢復完整說明。
 
 ## 8. 產生檔案位置

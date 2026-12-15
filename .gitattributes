@@ -1,1 +1,14 @@
 /work-products/tests/plan-fast-host-artifacts/** text eol=lf
+
+# Keep repository maintenance files out of user archives.
+/.codegraph export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/AGENTS.md export-ignore
+/scripts export-ignore
+/work-products/** export-ignore
+
+# The README copies this runnable example from the archive.
+/work-products/tests -export-ignore
+/work-products/tests/fixtures -export-ignore
+/work-products/tests/fixtures/gpu-backfill-rounds.py -export-ignore

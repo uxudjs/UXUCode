@@ -14,6 +14,24 @@ Verifiable software engineering workflows for Claude Code, Codex and OpenClaw, w
 
 **开发项目时，建议搭配安装 [CodeGraph](https://github.com/colbymchenry/codegraph) 插件。** 已有 `.codegraph/` 索引时，UXUCode 会引导宿主优先查询相关符号与调用者。没有索引也能独立使用，照常查阅源码。在项目根目录运行 `codegraph status` 可检查索引。只有决定为该项目建立索引时，才运行 `codegraph init`。UXUCode 不会代为安装或初始化。
 
+**筛选同名函数副本，工具返回的 token 减少 27.0%**
+
+在 UXUCode 5.12.2 仓库中，用 CodeGraph 1.6.7 按仓库相对路径和函数名查询 220 次。对同一份输出，分别统计原文和启用单函数筛选后的结果。
+
+| 比较项 | CodeGraph 原文 | 经 UXUCode 筛选 | 变化 |
+|---|---:|---:|---:|
+| 全部 220 次查询的 token | 143,440 | 104,759 | −27.0% |
+| 其中 55 次含同名定义的查询 | 64,487 | 25,806 | −60.0% |
+| 首次取得完整函数 | 219/220 | 219/220 | 不变 |
+
+47 次排除了其他路径的副本，目标源码和调用信息逐字保留。其余 173 次原样返回，包括仍需补读的一个长函数。
+
+只在预计有同名副本、且只需要其中一个函数时使用。没有副本时，筛选只会增加命令和进程开销。分析跨文件影响时保留全部定义。
+
+按 `o200k_base` 统计首次工具输出，不含命令、提示和补读。未证实整个任务能省下相同比例的 token 或减少返工。
+
+筛选示例见使用指南第 7 节。 [复现测试 `measure-codegraph.py --definitions`](https://github.com/uxudjs/UXUCode/blob/main/work-products/tests/measure-codegraph.py)
+
 范围待明确时可用 `spec`，需求已经清楚时，也可以直接进入 `plan`。实施用 `build`，按需使用 `debug`、`test`、`review` 和 `ship`。正式过程文件和测试归入 `work-products/`，产品文件使用项目原有位置。
 
 规格、计划、任务清单和持久测试是可进入版本控制的正式项目事实，调试记录和其他未声明过程文件默认只保留在本地。仓库静态校验通过不代表已安装的插件缓存已经重新加载。
@@ -71,9 +89,7 @@ node OpenClaw/scripts/install-profile.js --workspace "<请替换为OpenClaw工�
 
 在 Claude Code 或 Codex 中直接说「只审查这次修改，别改文件」即可。启动时载入的规则会提示模型按意图选择流程。日常使用无需输入命令。
 
-新安装默认使用 `auto`。先做最小必要检查，失败或证据不足再扩大验证，遇到风险会交代完整细节。更新保留原模式。要切换，在 Codex 输入 `@mode auto`，在 Claude Code 输入 `/uxu-code:mode auto`。切换不会启动构建或更换模型。
-
-**5.12.0 的实测范围**　普通消息不会逐条追加路由提示。用 CodeGraph 查询 12 个已知符号时，直接指定文件和符号比限制为单文件的探索查询少返回 67.6% 的 token。初版 `auto` 的配对测试未显示整体用量下降，修订版仅做离线验证，尚未证实能节省总费用或提高首答通过率。
+新安装默认使用 `auto`。先做最小必要检查，失败或证据不足再扩大验证，遇到风险会交代完整细节。更新保留原模式。要切换，在 Codex 输入 `@mode auto`，在 Claude Code 输入 `/uxu-code:mode auto`。切换不会启动构建或更换模型。普通消息不会逐条追加路由提示。
 
 ### Claude Code
 
@@ -186,6 +202,24 @@ codex plugin list --marketplace uxu-code-codex --json
 
 **開發專案時，建議搭配安裝 [CodeGraph](https://github.com/colbymchenry/codegraph) 外掛。** 已有 `.codegraph/` 索引時，UXUCode 會引導宿主優先查詢相關符號與呼叫者。沒有索引也能獨立使用，會照常查閱原始碼。在專案根目錄執行 `codegraph status` 可檢查索引。只有決定為該專案建立索引時，才執行 `codegraph init`。UXUCode 不會代為安裝或初始化。
 
+**篩選同名函式副本，工具回傳的 token 減少 27.0%**
+
+在 UXUCode 5.12.2 儲存庫中，用 CodeGraph 1.6.7 依儲存庫相對路徑和函式名稱查詢 220 次。對同一份輸出，分別統計原文和啟用單一函式篩選後的結果。
+
+| 比較項目 | CodeGraph 原文 | 經 UXUCode 篩選 | 變化 |
+|---|---:|---:|---:|
+| 全部 220 次查詢的 token | 143,440 | 104,759 | −27.0% |
+| 其中 55 次含同名定義的查詢 | 64,487 | 25,806 | −60.0% |
+| 首次取得完整函式 | 219/220 | 219/220 | 不變 |
+
+47 次排除了其他路徑的副本，目標原始碼和呼叫資訊逐字保留。其餘 173 次原樣回傳，包括仍需補讀的一個長函式。
+
+僅在預期有同名副本、且只需要其中一個函式時使用。沒有副本時，篩選只會增加指令和程序開銷。分析跨檔影響時保留全部定義。
+
+以 `o200k_base` 統計首次工具輸出，不含指令、提示和補讀。尚未證實整個任務能省下相同比例的 token 或減少返工。
+
+篩選範例見使用指南第 7 節。 [重現測試 `measure-codegraph.py --definitions`](https://github.com/uxudjs/UXUCode/blob/main/work-products/tests/measure-codegraph.py)
+
 範圍尚待確認時可用 `spec`，需求已經清楚時，也可以直接進入 `plan`。執行時使用 `build`，並按需使用 `debug`、`test`、`review` 和 `ship`。正式過程文件與測試放在 `work-products/`，產品檔案沿用專案原有位置。
 
 規格、計畫、任務清單與持久測試是可納入版本控制的正式專案事實，除錯紀錄與其他未聲明的過程檔案預設只保留在本機。儲存庫靜態驗證通過不代表已安裝的外掛快取已重新載入。
@@ -243,9 +277,7 @@ node OpenClaw/scripts/install-profile.js --workspace "<請替換為OpenClaw工�
 
 在 Claude Code 或 Codex 直接說「只審查這次修改，先別改檔」即可。啟動時載入的規則會提示模型依意圖選擇流程。日常使用無需輸入命令。
 
-新安裝預設使用 `auto`。先做最小必要檢查，失敗或證據不足再擴大驗證，遇到風險會交代完整細節。更新保留原模式。要切換，在 Codex 輸入 `@mode auto`，在 Claude Code 輸入 `/uxu-code:mode auto`。切換不會啟動建置或更換模型。
-
-**5.12.0 的實測範圍**　一般訊息不會逐則追加路由提示。用 CodeGraph 查詢 12 個已知符號時，直接指定檔案與符號比限定單一檔案的探索查詢少回傳 67.6% 的 token。初版 `auto` 的配對測試未顯示整體用量下降，修訂版僅做離線驗證，尚未證實能節省總費用或提高首答通過率。
+新安裝預設使用 `auto`。先做最小必要檢查，失敗或證據不足再擴大驗證，遇到風險會交代完整細節。更新保留原模式。要切換，在 Codex 輸入 `@mode auto`，在 Claude Code 輸入 `/uxu-code:mode auto`。切換不會啟動建置或更換模型。一般訊息不會逐則追加路由提示。
 
 ### Claude Code
 
@@ -358,6 +390,24 @@ codex plugin list --marketplace uxu-code-codex --json
 
 **We recommend installing the [CodeGraph](https://github.com/colbymchenry/codegraph) plugin alongside UXUCode for coding projects.** It is optional. With an existing `.codegraph/` index, UXUCode guides the host to look up specific symbols and callers first. Otherwise it uses regular source lookup. Run `codegraph status` at the project root to check the index. Run `codegraph init` only if you choose to index that project. UXUCode never installs or initializes CodeGraph automatically.
 
+**27.0% fewer output tokens when filtering duplicate function definitions**
+
+We queried 220 functions in the UXUCode 5.12.2 repository by repo-relative path and name using CodeGraph 1.6.7. Each comparison uses the same response before and after applying the single-function filter.
+
+| Metric | Raw CodeGraph | With UXUCode filter | Change |
+|---|---:|---:|---:|
+| Output tokens across all 220 lookups | 143,440 | 104,759 | −27.0% |
+| Of those, 55 lookups with duplicate names | 64,487 | 25,806 | −60.0% |
+| Complete function on first lookup | 219/220 | 219/220 | Unchanged |
+
+The filter removed other copies in 47 responses while preserving the target source and call details verbatim. The other 173 responses passed through unchanged, including one long function that still needed a follow-up read.
+
+Use the filter when you expect duplicate names and need just one function. With no duplicates, it only adds command and process overhead. Keep all definitions for impact analysis.
+
+Counts use `o200k_base` for the first tool response only. They exclude commands, prompts and follow-up reads. Total task savings and fewer revisions remain unproven.
+
+See section 7 of the usage guide for an example. [Reproduce with `measure-codegraph.py --definitions`](https://github.com/uxudjs/UXUCode/blob/main/work-products/tests/measure-codegraph.py)
+
 Use `spec` to clarify scope. Or when the request is already clear, you can go directly to `plan`. Use `build` for implementation and `debug`, `test`, `review` and `ship` as needed. Keep workflow files and tests in `work-products/` and product files in their project locations.
 
 Specifications, plans, task lists and durable tests are formal project facts that can be tracked in version control. Debug notes and other undeclared process files remain local by default. Passing repository static validation does not mean the installed plugin cache has reloaded.
@@ -415,9 +465,7 @@ node OpenClaw/scripts/install-profile.js --workspace "<replace-with-absolute-ope
 
 In Claude Code or Codex, try “Review this change without editing any files.” The startup instructions guide the model to choose a workflow from your request. Commands are optional.
 
-New installations default to `auto`. It starts with a focused check, expands verification on failure or uncertainty, and gives full details for risks. Existing modes stay selected. Use `@mode auto` in Codex or `/uxu-code:mode auto` in Claude Code to switch. This does not start a build or change your model.
-
-**What we measured in 5.12.0** Ordinary messages receive no per-message routing prompt. For 12 known symbols, direct CodeGraph lookups by file and symbol returned 67.6% fewer tokens than exploration limited to one file. Total token use did not fall in the initial `auto` comparison. We tested the revision offline only. Savings and better first-pass results remain unproven.
+New installations default to `auto`. It starts with a focused check, expands verification on failure or uncertainty, and gives full details for risks. Existing modes stay selected. Use `@mode auto` in Codex or `/uxu-code:mode auto` in Claude Code to switch. This does not start a build or change your model. Ordinary messages receive no per-message routing prompt.
 
 ### Claude Code
 
@@ -526,11 +574,13 @@ Rerun `OpenClaw/scripts/install-profile.js` for the target workspace. Preview wi
 
 ## Repository checks
 
-Run from the repository root / 在儲存庫根目錄執行：
+Run from the root of a Git clone. Release archives omit maintainer checks.
+
+請在 Git 複製的儲存庫根目錄執行。發佈壓縮檔不含維護者檢查程式。
 
 ```text
 node scripts/validate-all.js
 git diff --check
 ```
 
-The static gate covers both plugins, documentation and the OpenClaw profile. GPUBackfill behavior tests use Linux file locks and synthetic NVIDIA telemetry. The native Codex fixture uses a separate plugin cache. See [GPUBackfill deployment tests](work-products/tests/gpu-backfill-deploy.test.js) and [third-party notices](THIRD_PARTY_NOTICES.md).
+The static gate covers both plugins, documentation and the OpenClaw profile. GPUBackfill behavior tests use Linux file locks and synthetic NVIDIA telemetry. The native Codex fixture uses a separate plugin cache. See [GPUBackfill deployment tests](https://github.com/uxudjs/UXUCode/blob/main/work-products/tests/gpu-backfill-deploy.test.js) and [third-party notices](THIRD_PARTY_NOTICES.md).

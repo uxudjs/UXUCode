@@ -268,6 +268,16 @@ Claude Code and Codex load the selected mode at startup. Missing or invalid sett
 
 We recommend installing the [CodeGraph](https://github.com/colbymchenry/codegraph) plugin. In projects with an existing `.codegraph/` index, prefer `codegraph node SYMBOL --file PATH` for a known symbol and file. For exploration, start with `codegraph_explore` and `maxFiles: 1`. Check paths when definitions share a name and reuse returned source. Read the relevant source directly if tools, indexes or evidence are missing or stale. UXUCode never creates or syncs an index automatically. Conversation needs no lookup. Savings vary by task.
 
+From the repository root, use a relative path such as `src/file.js` without `./` or a leading slash. If you expect duplicates and need one function, pipe the first response through the bundled filter. It keeps the exact match with its call details and reports the original definition count. Ambiguous paths, warnings and unknown formats pass through unchanged. For impact analysis or all definitions, skip filtering and check callbacks and dynamic calls.
+
+In an indexed Git clone of UXUCode, try this Bash example. Check both exit codes and the returned path.
+
+```bash
+codegraph node readConfig --file Codex/hooks/hook-state.js |
+  node Codex/skills/using-uxucode/scripts/one-definition.js readConfig Codex/hooks/hook-state.js
+printf '%s\n' "${PIPESTATUS[@]}"
+```
+
 Correctness and safety always take priority. Deletion, migration, authentication, payment, permissions, deployment, architecture, and rollback restore full detail in every mode.
 
 ## 8. Generated File Locations

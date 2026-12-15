@@ -301,6 +301,8 @@ for (const host of routerHosts) {
           : JSON.parse(stdout).hookSpecificOutput.additionalContext;
         if (['root', 'nested'].includes(scenario)) {
           assert.match(context, /codegraph node .*--file .*codegraph_explore.*maxFiles[=:] ?1/i);
+          assert.match(context, /--file repo-relative-path\b/i);
+          assert.match(context, /reuse exact paths/i);
           assert.match(context, /(?:never|no) (?:auto-)?index/i);
           assert.match(context, /reuse.*(?:stale|missing)/i);
           assert.equal(context.split('codegraph_explore').length, 2);
